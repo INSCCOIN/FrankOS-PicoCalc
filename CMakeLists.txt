@@ -15,7 +15,7 @@ endif()
 
 cmake_minimum_required(VERSION 3.13)
 
-set(PICO_BOARD frank_m2)
+set(PICO_BOARD picocalc_pico2w)
 set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
 set(PICO_PLATFORM rp2350-arm-s)
 
@@ -34,20 +34,15 @@ pico_sdk_init()
 # Tell FreeRTOS port where to find FreeRTOSConfig.h
 set(FREERTOS_CONFIG_FILE_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/src CACHE STRING "")
 
-# DispHSTX display driver (DVI via HSTX peripheral)
-add_subdirectory(lib/DispHSTX DispHSTX)
-
-# Unified PS/2 driver (keyboard + mouse)
-add_subdirectory(drivers/ps2)
-
 # FatFS filesystem library
 add_subdirectory(drivers/fatfs)
 
 # SD card SPI driver
 include(drivers/sdcard/sdcard.cmake)
 
-# PSRAM speed option (set to "" to disable PSRAM HW init; detection still runs)
-set(PSRAM_SPEED "166" CACHE STRING "PSRAM max frequency in MHz (empty to disable HW init)")
+# PSRAM speed option.  The PicoCalc has no memory-mapped (QMI) PSRAM: its
+# mainboard PSRAM is SPI-attached on GPIO 2-5/20/21.  Leave empty.
+set(PSRAM_SPEED "" CACHE STRING "PSRAM max frequency in MHz (empty to disable HW init)")
 
 # Flash chip max frequency
 set(FLASH_SPEED "66" CACHE STRING "Flash chip max frequency in MHz")
@@ -64,6 +59,11 @@ add_executable(frankos
     src/main.c
     src/display.c
     src/keyboard.c
+
+    # PicoCalc hardware: SPI LCD and I2C keyboard controller
+    drivers/picocalc/lcd.c
+    drivers/picocalc/pc_kbd.c
+
     src/font8x8.c
     src/font8x16.c
     src/gfx.c
@@ -144,9 +144,6 @@ add_subdirectory(lib/hxcmod)
 # OPL FM synth + MIDI player
 add_subdirectory(lib/opl)
 
-# I2S audio PIO program (generates audio_i2s.pio.h)
-add_subdirectory(drivers/audio)
-
 # PIO UART for ESP-01 netcard (generates uart_tx.pio.h, uart_rx.pio.h)
 add_subdirectory(drivers/uart_pio)
 
@@ -154,7 +151,7 @@ add_subdirectory(drivers/uart_pio)
 add_subdirectory(drivers/usbhid)
 target_include_directories(frankos PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/src
-    ${CMAKE_CURRENT_LIST_DIR}/drivers/ps2
+    ${CMAKE_CURRENT_LIST_DIR}/drivers/picocalc
     ${CMAKE_CURRENT_LIST_DIR}/drivers/fatfs
     ${CMAKE_CURRENT_LIST_DIR}/drivers/psram
     ${CMAKE_CURRENT_LIST_DIR}/drivers/uart_pio
@@ -175,7 +172,7 @@ if(FLASH_SPEED)
     target_compile_definitions(frankos PRIVATE FLASH_MAX_FREQ_MHZ=${FLASH_SPEED})
 endif()
 
-# Force-include our DispHSTX config so the library sees it before its own _config.h
+# Force-include the FRANK OS build config into every translation unit
 target_compile_options(frankos PRIVATE -include ${CMAKE_CURRENT_LIST_DIR}/src/config.h)
 
 # MOS2 code uses int↔ptr casts extensively; relax these warnings
@@ -199,16 +196,9 @@ else()
     set(FRANK_VERSION_STR "${FRANK_VER_MAJOR}.${FRANK_VER_MINOR}")
 endif()
 
-# Display output: DVI (default) or VGA
-set(FRANK_DISPLAY "DVI" CACHE STRING "Display output: DVI or VGA")
-if(FRANK_DISPLAY STREQUAL "VGA")
-    set(FRANK_DISPLAY_DEFS FRANK_DISPLAY_VGA=1)
-endif()
-
 # MOS2 compile definitions
 target_compile_definitions(frankos PRIVATE
     FRANK_VERSION_STR="${FRANK_VERSION_STR}"
-    ${FRANK_DISPLAY_DEFS}
     FIRMWARE_OFFSET=256
     M_API_VERSION=28
     MIN_API_VERSION=14
@@ -220,8 +210,6 @@ target_compile_definitions(frankos PRIVATE
 )
 
 target_link_libraries(frankos
-    DispHSTX
-    ps2_driver
     sdcard
     usbhid
     helix
@@ -232,6 +220,8 @@ target_link_libraries(frankos
     hardware_clocks
     hardware_gpio
     hardware_spi
+    hardware_i2c
+    hardware_pwm
     hardware_pio
     hardware_dma
     hardware_flash
@@ -239,8 +229,8 @@ target_link_libraries(frankos
     FreeRTOS-Kernel-Heap4
 )
 
-# Custom linker script: OS code at top of 16MB flash (0x10F00000),
-# sys_table at 0x10FFF000, ZERO_BLOCK at 0x10EFF000.
+# Custom linker script: OS code at top of 4MB flash (0x10300000),
+# sys_table stored at 0x103FF000 and aliased to 0x10FFF000, ZERO_BLOCK at 0x102FF000.
 configure_file(${CMAKE_CURRENT_LIST_DIR}/memmap.ld.in ${CMAKE_BINARY_DIR}/memmap.ld @ONLY)
 pico_set_linker_script(frankos ${CMAKE_BINARY_DIR}/memmap.ld)
 target_link_options(frankos PRIVATE
@@ -252,8 +242,14 @@ if(USB_HID_ENABLED)
     pico_enable_stdio_usb(frankos 0)
     pico_enable_stdio_uart(frankos 1)
 else()
+    # Dev build: USB CDC plus UART0 (the PicoCalc's USB-C serial bridge)
     pico_enable_stdio_usb(frankos 1)
-    pico_enable_stdio_uart(frankos 0)
+    pico_enable_stdio_uart(frankos 1)
 endif()
+
+# RP2350-A2 erratum E10: picotool adds an "absolute" UF2 block, by default at
+# 0x10FFFF00.  On the Pico 2 W's 4MB flash that address wraps into the
+# sys_table sector, so place it in the unused page below ZERO_BLOCK instead.
+set_target_properties(frankos PROPERTIES PICOTOOL_EXTRA_UF2_ARGS "--abs-block;0x102FEF00")
 
 pico_add_extra_outputs(frankos)

@@ -26,6 +26,8 @@ static void settings_defaults(void) {
     g_settings.psram_freq_mhz = 0;     /* compile default */
     g_settings.rtc_scl_pin   = RTC_PIN_SCL;
     g_settings.rtc_sda_pin   = RTC_PIN_SDA;
+    g_settings.lcd_backlight = 255;
+    g_settings.kbd_backlight = 0;
 }
 
 void settings_load(void) {
@@ -53,6 +55,8 @@ void settings_load(void) {
         /* Older settings files stored 0 here — fall back to board defaults. */
         if (g_settings.rtc_scl_pin == 0) g_settings.rtc_scl_pin = RTC_PIN_SCL;
         if (g_settings.rtc_sda_pin == 0) g_settings.rtc_sda_pin = RTC_PIN_SDA;
+        /* Never restore a dark screen */
+        if (g_settings.lcd_backlight < 16) g_settings.lcd_backlight = 255;
         /* Apply saved theme */
         theme_set(g_settings.theme_id);
     }

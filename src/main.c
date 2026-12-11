@@ -15,6 +15,7 @@
 #include "hardware/structs/qmi.h"
 #include "hardware/watchdog.h"
 #include "hardware/dma.h"
+#include "hardware/pwm.h"
 #include "hardware/structs/pio.h"
 #include "tusb.h"
 #ifdef USB_HID_ENABLED
@@ -26,12 +27,12 @@
 #include "display.h"
 #include "window.h"
 #include "window_event.h"
-#include "ps2.h"
 #include "keyboard.h"
 #include "sdcard_init.h"
 #include "terminal.h"
 #include "shell.h"
 #include "menu.h"
+#include "dialog.h"
 #include "taskbar.h"
 #include "startmenu.h"
 #include "run_dialog.h"
@@ -42,7 +43,7 @@
 #include "cursor.h"
 #include "window_theme.h"
 #include "font.h"
-#include "disphstx.h"
+#include "pc_kbd.h"
 #include "psram.h"
 #include "swap.h"
 #include "alttab.h"
@@ -72,8 +73,8 @@
  * firmware's original SP and Reset from ZERO_BLOCK and jumps to it.
  * If Space key is held, it skips the jump and falls through to FRANK OS.
  *=========================================================================*/
-#define ZERO_BLOCK_OFFSET   ((16ul << 20) - (1ul << 20) - (4ul << 10))  /* 0xEFF000 */
-#define ZERO_BLOCK_ADDRESS  (XIP_BASE + ZERO_BLOCK_OFFSET)              /* 0x10EFF000 */
+#define ZERO_BLOCK_OFFSET   ((4ul << 20) - (1ul << 20) - (4ul << 10))   /* 0x2FF000 (4MB flash) */
+#define ZERO_BLOCK_ADDRESS  (XIP_BASE + ZERO_BLOCK_OFFSET)              /* 0x102FF000 */
 #define FLASH_MAGIC_OVER    0x3836d91au
 #define SRAM_MAGIC_BOOT     0x383da910u
 #define SRAM_MAGIC_ADDR     ((volatile uint32_t *)(0x20000000 + (512 << 10) - 8))
@@ -82,14 +83,6 @@
 
 /* 4KB erase block placeholder — placed at 0x10EFF000 by linker */
 const uint8_t erase_block[4096] __attribute__((aligned(4096), section(".erase_block"), used)) = {0};
-
-/* PS/2 GPIO registers for bare-metal Space key check */
-#define BM_IO_BANK0_BASE   0x40028000u
-#define BM_PADS_BANK0_BASE 0x40038000u
-#define BM_SIO_BASE         0xD0000000u
-#define BM_GPIO_IN_REG      (*(volatile uint32_t *)(BM_SIO_BASE + 0x008))
-#define BM_PS2_CLK_PIN      2
-#define BM_PS2_DATA_PIN     3
 
 __attribute__((constructor))
 static void before_main(void) {
@@ -105,56 +98,11 @@ static void before_main(void) {
     /* Clear SRAM magic so we don't loop */
     *SRAM_MAGIC_ADDR = 0;
 
-    /* Check if Space key is held — raw PS/2 GPIO polling.
+    /* Check if Space key is held on the PicoCalc keyboard.
      * If Space detected, fall through to FRANK OS. */
-    {
-        /* Configure GPIO 2 (CLK) and GPIO 3 (DATA) as SIO inputs with pull-ups */
-        *(volatile uint32_t *)(BM_IO_BANK0_BASE + 4 + BM_PS2_CLK_PIN * 8) = 5;
-        *(volatile uint32_t *)(BM_IO_BANK0_BASE + 4 + BM_PS2_DATA_PIN * 8) = 5;
-        uint32_t pad = (1u << 6) | (1u << 3) | (1u << 1); /* IE | PUE | SCHMITT */
-        *(volatile uint32_t *)(BM_PADS_BANK0_BASE + 4 + BM_PS2_CLK_PIN * 4) = pad;
-        *(volatile uint32_t *)(BM_PADS_BANK0_BASE + 4 + BM_PS2_DATA_PIN * 4) = pad;
-        for (volatile int d = 0; d < 5000; d++) ;
-
-        uint32_t clk_mask  = 1u << BM_PS2_CLK_PIN;
-        uint32_t data_mask = 1u << BM_PS2_DATA_PIN;
-
-        for (int attempt = 0; attempt < 30; attempt++) {
-            int timeout = 200000;
-            while ((BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            if (timeout <= 0) continue;
-            timeout = 50000;
-            while (!(BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            if (timeout <= 0) continue;
-
-            uint8_t data = 0;
-            int ok = 1;
-            for (int i = 0; i < 8 && ok; i++) {
-                timeout = 50000;
-                while ((BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-                if (timeout <= 0) { ok = 0; break; }
-                if (BM_GPIO_IN_REG & data_mask) data |= (1u << i);
-                timeout = 50000;
-                while (!(BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-                if (timeout <= 0) { ok = 0; break; }
-            }
-            if (!ok) continue;
-            /* Skip parity + stop bits */
-            timeout = 50000;
-            while ((BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            timeout = 50000;
-            while (!(BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            timeout = 50000;
-            while ((BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            timeout = 50000;
-            while (!(BM_GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-
-            if (data == 0x29) {
-                /* Space detected — set UI force magic and fall through */
-                *SRAM_UIFORCE_ADDR = SRAM_UIFORCE_MAGIC;
-                return;
-            }
-        }
+    if (pc_kbd_wait_for_key(' ', 300)) {
+        *SRAM_UIFORCE_ADDR = SRAM_UIFORCE_MAGIC;
+        return;
     }
 
     /* No Space key — check ZERO_BLOCK magic and jump to firmware */
@@ -301,75 +249,53 @@ void __attribute__((used)) hardfault_c_handler(uint32_t *stack, uint32_t lr_val)
     while (dma_hw->abort & ((1u << 10) | (1u << 11)))  /* wait until done */
         tight_loop_contents();
     pio1_hw->ctrl = 0;                                 /* disable all PIO1 SMs */
+    pwm_hw->en = 0;                                    /* stop speaker PWM */
 
     /* ---- Blue Screen of Death ---- */
     display_clear(COLOR_BLUE);
 
     char h[9];
 
-    bsod_text(2, 2, "FRANK OS");
-    bsod_text(2, 4, "A fatal exception has occurred at 0x");
+    /* Laid out for the 40-column (320px) PicoCalc screen */
+    bsod_text(1, 1, "FRANK OS");
+    bsod_text(1, 3, "A fatal exception has occurred");
+    bsod_text(1, 4, "at 0x");
     hex32(h, g_crash_dump.pc);
-    bsod_text(38, 4, h);
+    bsod_text(6, 4, h);
 
-    bsod_text(2, 6, "* Press reset to restart the computer.");
-    bsod_text(2, 7, "* The system will auto-restart in 10 seconds.");
+    bsod_text(1, 6, "* Press reset to restart.");
+    bsod_text(1, 7, "* Auto-restart in 10 seconds.");
 
-    bsod_text(2, 9, "Technical information:");
+    bsod_text(1, 9, "Technical information:");
 
-    /* PC  LR  SP */
-    {
-        char line[80];
-        memset(line, 0, sizeof(line));
-        memcpy(line, "PC=", 3);
-        hex32(line + 3, g_crash_dump.pc);
-        memcpy(line + 11, "  LR=", 5);
-        hex32(line + 16, g_crash_dump.lr);
-        memcpy(line + 24, "  SP=", 5);
-        hex32(line + 29, g_crash_dump.sp);
-        bsod_text(2, 11, line);
-    }
-
-    /* CFSR  HFSR  BFAR */
-    {
-        char line[80];
-        memset(line, 0, sizeof(line));
-        memcpy(line, "CFSR=", 5);
-        hex32(line + 5, g_crash_dump.cfsr);
-        memcpy(line + 13, "  HFSR=", 7);
-        hex32(line + 20, g_crash_dump.hfsr);
-        memcpy(line + 28, "  BFAR=", 7);
-        hex32(line + 35, g_crash_dump.bfar);
-        bsod_text(2, 12, line);
-    }
-
-    /* R0  R1  R2  R3 */
-    {
-        char line[80];
-        memset(line, 0, sizeof(line));
-        memcpy(line, "R0=", 3);
-        hex32(line + 3, g_crash_dump.r0);
-        memcpy(line + 11, "  R1=", 5);
-        hex32(line + 16, g_crash_dump.r1);
-        memcpy(line + 24, "  R2=", 5);
-        hex32(line + 29, g_crash_dump.r2);
-        memcpy(line + 37, "  R3=", 5);
-        hex32(line + 42, g_crash_dump.r3);
-        bsod_text(2, 13, line);
+    static const char *const names[] = {
+        "PC  ", "LR  ", "SP  ", "CFSR", "HFSR", "BFAR",
+        "R0  ", "R1  ", "R2  ", "R3  ", "R12 "
+    };
+    const uint32_t vals[] = {
+        g_crash_dump.pc, g_crash_dump.lr, g_crash_dump.sp,
+        g_crash_dump.cfsr, g_crash_dump.hfsr, g_crash_dump.bfar,
+        g_crash_dump.r0, g_crash_dump.r1, g_crash_dump.r2,
+        g_crash_dump.r3, g_crash_dump.r12
+    };
+    for (int i = 0; i < 11; i++) {
+        char line[20];
+        memcpy(line, names[i], 4);
+        line[4] = '=';
+        hex32(line + 5, vals[i]);
+        line[13] = '\0';
+        bsod_text(1 + (i & 1) * 19, 11 + i / 2, line);
     }
 
     display_swap_buffers();
 
     // Reboot via watchdog in ~10 seconds so the user can read the BSOD.
     watchdog_enable(10000, false);
-    // Blink LED until watchdog fires
-    *(volatile unsigned int *)0xd0000038 = (1u << 25);
-    for (;;) {
-        *(volatile unsigned int *)0xd0000018 = (1u << 25);
-        for (volatile int i = 0; i < 3000000; i++);
-        *(volatile unsigned int *)0xd0000020 = (1u << 25);
-        for (volatile int i = 0; i < 3000000; i++);
-    }
+    // Wait for the watchdog (GPIO 25 is the CYW43 chip select on the
+    // Pico 2 W, so there is no LED to blink).  Core 1 keeps refreshing the
+    // LCD, so the screen above stays visible.
+    for (;;)
+        tight_loop_contents();
 }
 
 static void usb_service_task(void *params) {
@@ -388,7 +314,7 @@ static void usb_service_task(void *params) {
 /*==========================================================================
  * Compositor task — runs on Core 0 under FreeRTOS.
  *
- * DispHSTX manages DVI output on Core 1 internally.  The compositor
+ * Core 1 refreshes the LCD from the framebuffer.  The compositor
  * runs here, dispatching window events and recompositing the scene
  * when input marks the display dirty.
  *=========================================================================*/
@@ -476,11 +402,12 @@ static void compositor_task(void *params) {
         }
         if (g_spawn_network_settings_pending) {
             g_spawn_network_settings_pending = false;
-            extern const uint8_t *net_icon16_connect_get(void);
-            extern const uint8_t *net_icon32_connect_get(void);
-            wm_set_pending_icon(net_icon16_connect_get());
-            wm_set_pending_icon32(net_icon32_connect_get());
-            network_settings_create();
+            /* The ESP-01 netcard does not exist on the PicoCalc */
+            dialog_show(HWND_NULL, "Network",
+                        "No network card is fitted.\n\n"
+                        "The PicoCalc build does not\n"
+                        "use the ESP-01 netcard.",
+                        DLG_ICON_INFO, DLG_BTN_OK);
         }
         if (g_spawn_clock_settings_pending) {
             g_spawn_clock_settings_pending = false;
@@ -884,11 +811,11 @@ static void input_task(void *params) {
             g_video_dirty = true;
         }
 
-        /* Poll mouse — merge PS/2 and USB HID sources */
+        /* Poll mouse — keyboard pointer mode and USB HID sources */
         int16_t dx = 0, dy = 0;
         int8_t wheel = 0;
         uint8_t buttons = 0;
-        bool mouse_activity = ps2_mouse_get_state(&dx, &dy, &wheel, &buttons);
+        bool mouse_activity = keyboard_pointer_get_state(&dx, &dy, &wheel, &buttons);
 
 #ifdef USB_HID_ENABLED
         {
@@ -1005,7 +932,7 @@ static void __no_inline_not_in_flash_func(set_flash_timings)(int cpu_mhz) {
 }
 
 int main(void) {
-#if CPU_CLOCK_MHZ > 252
+#if CPU_CLOCK_MHZ > 150
     vreg_disable_voltage_limit();
     vreg_set_voltage(CPU_VOLTAGE);
     set_flash_timings(CPU_CLOCK_MHZ);
@@ -1016,11 +943,12 @@ int main(void) {
         set_sys_clock_khz(252 * 1000, true);
     }
 
-    /* ATRANS3: With 16MB flash, 0x10FFF000 maps directly to flash 0xFFF000.
-     * Set identity mapping for the top 4MB window (0x10C00000–0x10FFFFFF
-     * → flash 0xC00000–0xFFFFFF) so the sys_table at 0x10FFF000 works. */
+    /* ATRANS3: the Pico 2 W has 4MB of flash.  Point the top 4MB window
+     * (0x10C00000–0x10FFFFFF) at physical flash 0–4MB so the MOS2 sys_table
+     * address 0x10FFF000 reads the table stored at flash 0x3FF000
+     * (0x103FF000, see memmap.ld.in). */
     qmi_hw->atrans[3] = (0x400u << QMI_ATRANS3_SIZE_LSB)
-                       | (0xC00u << QMI_ATRANS3_BASE_LSB);
+                       | (0x000u << QMI_ATRANS3_BASE_LSB);
 
     /* Clear SRAM UI-force magic left over from Space-escape boot */
     *SRAM_UIFORCE_ADDR = 0;
@@ -1050,15 +978,9 @@ int main(void) {
     }
 
     stdio_init_all();
-#if LIB_PICO_STDIO_USB
-    /* Dev builds (USB_HID=0): USB CDC is the stdio sink. Wait until the
-     * host terminal opens the port, then sleep 3 s before any printf fires,
-     * so the whole boot log lands in the console. */
-    while (!stdio_usb_connected()) {
-        sleep_ms(10);
-    }
-    sleep_ms(3000);
-#endif
+    /* PicoCalc: stdio goes to UART0 (GP0/GP1, the PicoCalc's USB-C serial
+     * port) and, in dev builds, also to the Pico's USB CDC.  Boot does not
+     * wait for a terminal: the PicoCalc must start on battery alone. */
 
     // Check for saved HardFault info from previous crash
     if (g_crash_dump.magic == 0xDEAD0001) {
@@ -1078,11 +1000,7 @@ int main(void) {
     printf("\n== FRANK OS ==\n");
     printf("CPU: %lu MHz\n", (unsigned long)(clock_get_hz(clk_sys) / 1000000));
     printf("Scheduler: FreeRTOS\n");
-#if DISPHSTX_USE_DVI
-    printf("Display: DispHSTX DVI\n");
-#else
-    printf("Display: DispHSTX VGA\n");
-#endif
+    printf("Display: PicoCalc 320x320 SPI LCD\n");
     stdio_flush();
 
     printf("Initializing display...\n"); stdio_flush();
@@ -1099,25 +1017,11 @@ int main(void) {
     printf("PSRAM: %u KB\n", psram_detected_bytes() / 1024);
     stdio_flush();
 
-    printf("Initializing PS/2 (unified driver)...\n"); stdio_flush();
-    if (ps2_init(pio0, PS2_PIN_CLK, PS2_MOUSE_CLK)) {
-        printf("PS/2 PIO initialized (kbd CLK=%d, mouse CLK=%d)\n",
-               PS2_PIN_CLK, PS2_MOUSE_CLK);
-        bool mouse_ok = false;
-        for (int attempt = 0; attempt < 5 && !mouse_ok; attempt++) {
-            if (attempt) {
-                printf("PS/2 mouse init retry %d...\n", attempt);
-                sleep_ms(100);
-            }
-            mouse_ok = ps2_mouse_init_device();
-        }
-        if (mouse_ok) {
-            printf("PS/2 mouse initialized (wheel=%d)\n", ps2_mouse_has_wheel());
-        } else {
-            printf("PS/2 mouse device init failed after 5 attempts\n");
-        }
+    printf("Initializing PicoCalc keyboard...\n"); stdio_flush();
+    if (pc_kbd_init()) {
+        printf("Keyboard controller OK (I2C1 0x%02X)\n", PICOCALC_KBD_ADDR);
     } else {
-        printf("PS/2 PIO init failed\n");
+        printf("Keyboard controller not responding\n");
     }
     stdio_flush();
 
@@ -1135,8 +1039,12 @@ int main(void) {
     /* Load persistent settings from /fos/settings.dat (safe if no SD) */
     settings_load();
 
-    /* Initialize DS3231 RTC (bit-banged I2C on configurable pins). */
-    rtc_init();
+    /* Restore the PicoCalc backlights (applied by the input task) */
+    pc_kbd_request_lcd_backlight(settings_get()->lcd_backlight);
+    pc_kbd_request_kbd_backlight(settings_get()->kbd_backlight);
+
+    /* No DS3231 on the PicoCalc: rtc_init() is not called, so the RTC API
+     * reports "not present" (GPIO 29 belongs to the Pico 2 W radio). */
 
     /* Initialize sound mixer (starts I2S at 44100 Hz, DMA plays silence) */
     snd_init();
@@ -1153,14 +1061,14 @@ int main(void) {
     /* Load saved WiFi config from /fos/wifi.dat */
     wifi_config_load();
 
-    /* Spawn netcard task — probes modem, auto-reconnects if config exists */
-    netcard_init_async();
+    /* No ESP-01 netcard on the PicoCalc: netcard_init_async() is not
+     * called. */
 
-    /* Install multicore lockout handler on Core 1 so flash_block() can
-     * safely pause Core 1 during flash erase/program operations.
-     * Done after SD mount to avoid SIO FIFO IRQ interfering with SPI init. */
-    DispHstxCore1Exec(multicore_lockout_victim_init);
-    DispHstxCore1Wait();
+    /* Start the LCD refresh loop on Core 1.  It installs the multicore
+     * lockout handler so flash_block() can safely pause Core 1 during flash
+     * erase/program operations.  Done after SD mount to avoid SIO FIFO IRQ
+     * interfering with SPI init. */
+    display_start_core1();
 
     /* Play startup sound (spawns a one-shot FreeRTOS task) */
     startup_sound_start();

@@ -402,14 +402,14 @@ hwnd_t terminal_create(void) {
     /* Compute outer window size:
      * client = 560 x 320 (70 cols * 8px, 20 rows * 16px)
      * + title bar + menu bar + borders */
-    int16_t client_w = TERM_COLS * TERM_FONT_W;  /* 560 */
-    int16_t client_h = TERM_ROWS * TERM_FONT_H;  /* 320 */
+    int16_t client_w = TERM_COLS * TERM_FONT_W;  /* 312 */
+    int16_t client_h = TERM_ROWS * TERM_FONT_H;  /* 240 */
     int16_t outer_w = client_w + 2 * THEME_BORDER_WIDTH;
     int16_t outer_h = client_h + THEME_TITLE_HEIGHT + THEME_MENU_HEIGHT +
                       2 * THEME_BORDER_WIDTH;
 
     t->hwnd = wm_create_window(
-        10, 10, outer_w, outer_h,
+        0, 0, outer_w, outer_h,
         L(STR_TERMINAL),
         WF_CLOSABLE | WF_MOVABLE | WF_RESIZABLE | WF_BORDER | WF_MENUBAR | WF_FULLSCREENABLE | WF_HIDE_CURSOR,
         terminal_event,

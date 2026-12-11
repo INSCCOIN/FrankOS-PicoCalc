@@ -1,10 +1,12 @@
-# FRANK OS
+# FRANK OS for the ClockworkPi PicoCalc
+
+> **This fork runs FRANK OS on the [ClockworkPi PicoCalc](https://www.clockworkpi.com/picocalc) with a Raspberry Pi Pico 2 W.** It drives the PicoCalc's 320x320 LCD, its I2C keyboard, SD card slot and speakers, and lays the desktop out for the small screen. The original FRANK M2 (HDMI, PS/2) hardware is not supported by this fork. See [PicoCalc port](#picocalc-port) below.
 
 Official page: **[frank.rh1.tech](https://frank.rh1.tech/)** — hub for all FRANK boards and firmware.
 
 Desktop operating system for the RP2350 microcontroller. Windowed GUI with mouse, terminal, file manager, and apps, all in 520 KB of SRAM.
 
-Built on FreeRTOS with DVI video output, PS/2 keyboard and mouse input, SD card storage, and optional PSRAM for application memory. Compatible with [Murmulator OS 2](https://github.com/DnCraptor/murmulator-os2) applications.
+Built on FreeRTOS with SPI LCD output, the PicoCalc keyboard (with a keyboard-driven mouse pointer), SD card storage and PWM audio. Compatible with [Murmulator OS 2](https://github.com/DnCraptor/murmulator-os2) applications.
 
 ![Desktop with file manager and terminal](images/screenshot1.png)
 
@@ -17,7 +19,7 @@ Built on FreeRTOS with DVI video output, PS/2 keyboard and mouse input, SD card 
 - Windows 95-style desktop on a microcontroller: window management, menus, dialogs, multitasking
 - Loads standalone ELF apps from SD card via a stable syscall table (binary-compatible across firmware updates)
 - 14 built-in apps: text editor, drawing program, card games, MP3 player, video player, NES emulator, ZX Spectrum emulator, BASIC interpreter, and more
-- Dual-core: Core 0 runs FreeRTOS (UI, input, apps), Core 1 does real-time DVI scanline rendering
+- Dual-core: Core 0 runs FreeRTOS (UI, input, apps), Core 1 refreshes the LCD
 - Hard fault recovery with crash dumps that survive warm resets
 
 ## Desktop Environment
@@ -173,7 +175,7 @@ Applications register the file extensions they handle via `.inf` metadata files.
 
 ## Audio
 
-- I2S stereo output via PIO with DMA ping-pong buffering
+- Stereo PWM output to the PicoCalc speakers (GPIO 26/27) with DMA ping-pong buffering
 - 4 concurrent sound channels
 - Volume control (5 levels, persisted in settings)
 - Startup sound (Windows 95 WAV)
@@ -195,76 +197,64 @@ Applications register the file extensions they handle via `.inf` metadata files.
 | **Alt+Enter** | Toggle fullscreen (terminal) |
 | **Alt+Letter** | Open menu (e.g. Alt+F for File) |
 
-## Display
+## PicoCalc port
 
-- **Desktop mode:** 640x480 at 60 Hz, 4-bit paletted (16 colors)
-- **Fullscreen mode:** 320x240 at 60 Hz, 8-bit paletted (256 colors), for emulator apps
-- **Output:** DVI via RP2350 HSTX peripheral
-- **Rendering:** Core 1 does real-time DVI scanline output via DispHSTX
-- Video mode hot-swap during vblank (no DVI restart needed)
+### Controls
+
+The PicoCalc has no mouse and no Windows key, so a few keys take those roles:
+
+| Key | Action |
+|-----|--------|
+| **Brk** (Shift+Esc) or **Ctrl+Esc** | Open/close the Start menu (acts as the Windows key) |
+| **F10** (Shift+F5) | Toggle pointer mode |
+| Arrows (pointer mode) | Move the mouse pointer; holding speeds it up |
+| **Enter** / **Space** (pointer mode) | Left mouse button (hold and move to drag) |
+| **Backspace** (pointer mode) | Right mouse button |
+| **Esc** or **F10** (pointer mode) | Leave pointer mode |
+
+All the usual keyboard shortcuts (Alt+Tab, Alt+F4, Alt+Space, Alt+letter menus, arrow-key navigation) work as before. Held keys repeat after 450 ms.
+
+A USB keyboard or mouse plugged into the Pico's USB port also works in release builds (`./release.sh`, USB HID host).
+
+### Display
+
+- **Desktop mode:** 320x320, 4-bit paletted (16 colours), the native PicoCalc resolution
+- **Fullscreen mode:** 320x240, 8-bit paletted (256 colours) for emulator apps, centred with black bars
+- **Output:** ST7365P / ILI9488 LCD on SPI1. Core 1 converts the framebuffer to RGB565 and sends only the rows that changed.
+- Windows that apps request larger than the screen are shrunk to fit, and the built-in apps and dialogs are laid out for 320x320.
+
+### Battery and backlights
+
+- The taskbar shows the battery level (`+` while charging, red at 15% or below).
+- **Control Panel → PicoCalc** sets the screen and keyboard backlights and shows the battery. The settings are saved to the SD card.
+
+### Hardware not available on the PicoCalc
+
+- **PSRAM:** the PicoCalc's 8 MB PSRAM is wired to plain GPIOs (SPI/PIO), not to the RP2350's memory-mapped QSPI bus, so FRANK OS can't use it as memory. Apps run from the 200 KB FreeRTOS heap instead, so large apps may not fit.
+- **ESP-01 network card and DS3231 clock:** not fitted. Settings → Network says so, and the taskbar clock shows time since power-on.
+- **Wi-Fi:** the Pico 2 W radio is not used yet.
+
+### Flash layout (4 MB)
+
+The Pico 2 W has 4 MB of flash, not 16 MB. FRANK OS lives in the top megabyte (0x10300000). The MOS2 app table that apps expect at 0x10FFF000 is stored at 0x103FF000; at boot, QMI address-translation window 3 is pointed at physical flash so that 0x10FFF000 reaches it. Existing ELF apps therefore run unchanged.
+
+**Firmware menu:** the firmware you flash must fit in the first ~3 MB. Holding Space at power-on to get back to FRANK OS only works for MOS2-style (`.m2p2`) images. For a plain `.uf2` firmware, re-flash FRANK OS using BOOTSEL.
 
 ## Supported Board
 
-FRANK OS targets the [**FRANK M2**](https://github.com/rh1tech/frank) board — an RP2350B-based development board with DVI output, PS/2 ports, SD card slot, and PSRAM.
+- **ClockworkPi PicoCalc** (mainboard v2.0) with a **Raspberry Pi Pico 2 W** (RP2350A, 4 MB flash)
 
-- **MCU:** RP2350B (QFN-80, 48 GPIO)
-- **Flash:** 16 MB
-- **PSRAM:** QSPI (optional, auto-detected)
-- **Video:** DVI via HSTX peripheral
-- **Input:** PS/2 keyboard + PS/2 mouse
-- **Storage:** SD card (SPI mode)
-- **Audio:** I2S stereo + PWM beeper
+## GPIO Pinout (PicoCalc)
 
-> **Note:** The M1 board layout is no longer supported. FRANK OS builds exclusively for the M2 GPIO layout.
-
-## GPIO Pinout (M2 Layout)
-
-### DVI (HSTX)
-| Signal | GPIO |
-|--------|------|
-| CLK-   | 12   |
-| CLK+   | 13   |
-| D0-    | 14   |
-| D0+    | 15   |
-| D1-    | 16   |
-| D1+    | 17   |
-| D2-    | 18   |
-| D2+    | 19   |
-
-### PS/2 Keyboard
-| Signal | GPIO |
-|--------|------|
-| CLK    | 2    |
-| DATA   | 3    |
-
-### PS/2 Mouse
-| Signal | GPIO |
-|--------|------|
-| CLK    | 0    |
-| DATA   | 1    |
-
-### SD Card (SPI)
-| Signal   | GPIO |
+| Function | GPIO |
 |----------|------|
-| CLK      | 6    |
-| CMD/MOSI | 7    |
-| DAT0/MISO| 4    |
-| DAT3/CS  | 5    |
-
-### PSRAM (QSPI CS1)
-| Package     | GPIO |
-|-------------|------|
-| RP2350A (QFN-60) | 8  |
-| RP2350B (QFN-80) | 47 |
-
-> Pin is auto-detected at runtime based on the RP2350 package variant.
-
-### Audio
-| Signal | GPIO |
-|--------|------|
-| I2S DATA | 20 |
-| I2S CLK  | 21 |
-| Beeper   | 22 |
+| UART0 TX / RX (USB-C serial, debug console) | 0 / 1 |
+| Keyboard controller I2C1 SDA / SCL (addr 0x1F) | 6 / 7 |
+| LCD SPI1 SCK / MOSI / MISO | 10 / 11 / 12 |
+| LCD CS / DC / RST | 13 / 14 / 15 |
+| SD card SPI0 MISO / CS / SCK / MOSI | 16 / 17 / 18 / 19 |
+| Speaker PWM left / right | 26 / 27 |
+| CYW43 radio (not used by FRANK OS) | 23, 24, 25, 29 |
 
 ## Architecture
 
@@ -272,20 +262,18 @@ FreeRTOS tasks on Core 0:
 
 | Task | Priority | Description |
 |------|----------|-------------|
-| **USB** | Highest | TinyUSB CDC serial console |
-| **Input** | 3 | PS/2 keyboard/mouse polling and event routing |
+| **USB** | Highest | TinyUSB CDC serial console (or USB HID host in release builds) |
+| **Input** | 3 | PicoCalc keyboard polling, pointer mode and event routing |
 | **Compositor** | 2 | Window manager event dispatch and screen compositing |
-| **Heartbeat** | 1 | LED blink (system alive indicator) |
 | **Shell** (per terminal) | -- | Command-line interpreter |
 | **App** (per ELF) | -- | Standalone application task |
 
-Core 1 runs the DispHSTX DVI scanline renderer.
+Core 1 runs the LCD refresh loop.
 
 ### Memory
 
-- **520 KB SRAM** — FreeRTOS heap, framebuffer (150 KB), task stacks, window state, terminal buffers
-- **16 MB flash** — FRANK OS occupies the top 1 MB (0x10F00000), user firmware can be flashed at offset 0 without overwriting the OS; sys_table at 0x10FFF000
-- **PSRAM** (optional) — used for ELF application memory, auto-detected at boot
+- **520 KB SRAM:** FreeRTOS heap (200 KB), framebuffer (75 KB), task stacks, window state, terminal buffers
+- **4 MB flash:** FRANK OS occupies the top 1 MB (see [Flash layout](#flash-layout-4-mb))
 
 ### ELF Application Model
 
@@ -299,8 +287,8 @@ Crash dumps are saved to uninitialized SRAM and survive warm resets for post-mor
 
 ### Prerequisites
 
-1. [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) (version 2.0+)
-2. ARM GCC toolchain (`arm-none-eabi-gcc`)
+1. [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) 2.2.0
+2. ARM GCC toolchain 14.2 (`arm-none-eabi-gcc`); older toolchains may fail to compile the bundled musl code
 3. CMake 3.13+
 4. Python 3 (for icon tools)
 5. `picotool` (for flashing)
@@ -311,29 +299,27 @@ export PICO_SDK_PATH=/path/to/pico-sdk
 
 ### Required Libraries (git submodules)
 
-The following libraries are pulled automatically via `git clone --recursive` or `git submodule update --init --recursive`:
-
 | Library | Path | Description |
 |---------|------|-------------|
 | [FreeRTOS-Kernel](https://github.com/raspberrypi/FreeRTOS-Kernel) | `lib/FreeRTOS-Kernel` | RTOS kernel (Raspberry Pi fork with RP2350 port) |
-| [DispHSTX](https://github.com/Panda381/DispHSTX) | `lib/DispHSTX` | DVI/VGA scanline renderer for RP2350 HSTX peripheral |
 
 Additional libraries in `lib/` (helix, hxcmod, opl) are bundled directly and do not require submodule init.
 
 ### Build Steps
 
 ```bash
-# Clone with submodules (FreeRTOS-Kernel + DispHSTX):
-git clone --recursive https://github.com/rh1tech/frankos.git
-cd frankos
+git clone --recursive <this repository>
+cd FrankOS-PicoCalc
 
-# If you already cloned without --recursive, fetch submodules separately:
+# If you already cloned without --recursive:
 git submodule update --init --recursive
 
-# Set SDK path and build:
 export PICO_SDK_PATH=/path/to/pico-sdk
-./build.sh
+./build.sh        # development build: stdio on USB CDC + UART0
+./release.sh      # release build: USB HID host enabled
 ```
+
+The firmware is `build/frankos.uf2`. Hold BOOTSEL on the Pico 2 W while connecting USB, then copy the file to the `RP2350` drive.
 
 ### Flashing
 
@@ -359,9 +345,7 @@ Compiled apps (binaries, `.inf` metadata, `.ico` icons) are placed directly in `
 
 ## Requirements
 
-- [FRANK M2](https://github.com/rh1tech/frank) board (or any RP2350B board with matching pinout)
-- PS/2 keyboard and mouse
-- DVI monitor
+- ClockworkPi PicoCalc with a Raspberry Pi Pico 2 W
 - FAT32-formatted SD card
 
 ## Documentation
@@ -389,7 +373,9 @@ Third-party components retain their original licenses (MIT, BSD-3-Clause, ISC, A
 
 - **[Murmulator OS 2](https://github.com/DnCraptor/murmulator-os2)** by DnCraptor (GPL-3.0) — application loading, system table, shell, and POSIX compatibility layer
 - **[FreeRTOS](https://github.com/FreeRTOS/FreeRTOS-Kernel)** by Amazon Web Services (MIT) — real-time kernel for task scheduling
-- **[DispHSTX](https://github.com/Panda381/DispHSTX)** by Miroslav Nemecek (BSD-3-Clause) — DVI display driver for RP2350 HSTX
+- **[DispHSTX](https://github.com/Panda381/DispHSTX)** by Miroslav Nemecek (BSD-3-Clause) — DVI display driver used by the original HDMI build
+- **[CalcIDE](https://github.com/INSCCOIN/calc-ide) / [CalcOS](https://github.com/INSCCOIN/CalcOS)** (MIT) — the PicoCalc LCD and keyboard-controller drivers this port adapts
+- **[ClockworkPi PicoCalc](https://github.com/clockworkpi/PicoCalc)** — hardware reference: pin map, LCD init sequence, keyboard controller registers
 - **[FatFs](http://elm-chan.org/fsw/ff/)** by ChaN (BSD-style) — FAT filesystem for SD card access
 - **[Pico SDK](https://github.com/raspberrypi/pico-sdk)** by Raspberry Pi Ltd. (BSD-3-Clause) — hardware abstraction for RP2350
 - **Helix MP3 Decoder** (RealNetworks) — fixed-point MP3 decoding

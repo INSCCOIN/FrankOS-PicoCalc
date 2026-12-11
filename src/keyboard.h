@@ -39,8 +39,16 @@ typedef struct {
 #define KBD_MOD_CTRL    (KBD_MOD_LCTRL  | KBD_MOD_RCTRL)
 #define KBD_MOD_ALT     (KBD_MOD_LALT   | KBD_MOD_RALT)
 
-// Poll PS/2 keyboard for new scancodes. Call frequently from main loop.
+// Poll the PicoCalc keyboard controller. Call frequently from main loop.
 void keyboard_poll(void);
+
+// Pointer mode (PicoCalc has no mouse): F10 toggles; arrows move the
+// cursor, Enter/Space = left button, Backspace = right button, Esc exits.
+bool keyboard_pointer_mode(void);
+// Same contract as ps2_mouse_get_state(): deltas since the last call
+// (+dy is up), current buttons; returns true if anything changed.
+bool keyboard_pointer_get_state(int16_t *dx, int16_t *dy, int8_t *wheel,
+                                uint8_t *buttons);
 
 // Get next key event. Returns true if an event was available.
 bool keyboard_get_event(key_event_t *ev);

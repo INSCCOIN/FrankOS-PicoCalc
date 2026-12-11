@@ -7,6 +7,8 @@
  */
 
 #include "taskbar.h"
+#include "pc_kbd.h"
+#include <stdio.h>
 #include "window.h"
 #include "window_event.h"
 #include "window_theme.h"
@@ -55,10 +57,15 @@ extern void spawn_network_settings(void);
 static inline bool tray_has_lang(void) { return settings_get()->language != LANG_EN; }
 static inline bool tray_has_net(void)  { return netcard_wifi_connected(); }
 
+/* PicoCalc battery gauge (from the keyboard controller) */
+#define TRAY_BAT_W      28
+static inline bool tray_has_bat(void)  { return pc_kbd_battery_cached(NULL) >= 0; }
+
 static inline int tray_w(void) {
     int w = 4 + 16 + 4 + 40;   /* margin + vol + gap + clock = 64 base */
     if (tray_has_net())  w += 20; /* net icon + gap */
     if (tray_has_lang()) w += 20; /* lang box + gap */
+    if (tray_has_bat())  w += TRAY_BAT_W;
     return w;
 }
 static inline int tray_x(void) { return (int)display_width - tray_w() - 2; }
@@ -67,7 +74,8 @@ static inline int tray_x(void) { return (int)display_width - tray_w() - 2; }
 static inline int lang_icon_x(void) { return tray_x() + 4; }
 static inline int net_icon_x(void)  { return lang_icon_x() + (tray_has_lang() ? 20 : 0); }
 static inline int vol_icon_x(void)  { return net_icon_x() + (tray_has_net() ? 20 : 0); }
-static inline int clock_x(void)     { return vol_icon_x() + 20; }
+static inline int bat_x(void)       { return vol_icon_x() + 20; }
+static inline int clock_x(void)     { return bat_x() + (tray_has_bat() ? TRAY_BAT_W : 0); }
 #define ICON_Y            (BUTTON_Y + 3)
 #define CLOCK_Y           (BUTTON_Y + (BUTTON_HEIGHT - FONT_UI_HEIGHT) / 2)
 
@@ -171,6 +179,16 @@ void taskbar_tick(void) {
     if (prev_net_active && !net_active)
         taskbar_invalidate();
     prev_net_active = net_active;
+
+    /* Repaint when the battery reading or charging state changes */
+    static int prev_bat = -2;
+    bool chg = false;
+    int bat = pc_kbd_battery_cached(&chg);
+    int bat_key = bat < 0 ? -1 : (bat * 2 + (chg ? 1 : 0));
+    if (bat_key != prev_bat) {
+        prev_bat = bat_key;
+        taskbar_invalidate();
+    }
 }
 
 void taskbar_draw(void) {
@@ -292,6 +310,16 @@ void taskbar_draw(void) {
 
         /* Speaker icon */
         gfx_draw_icon_16(vol_icon_x(), ICON_Y, fn_icon16_volume_get());
+
+        /* Battery: "87%", or "+87%" while charging; red when low */
+        if (tray_has_bat()) {
+            bool chg = false;
+            int pct = pc_kbd_battery_cached(&chg);
+            char bt[6];
+            snprintf(bt, sizeof(bt), "%s%d%%", chg ? "+" : "", pct);
+            uint8_t col = (!chg && pct <= 15) ? COLOR_RED : COLOR_BLACK;
+            gfx_text_ui(bat_x(), CLOCK_Y, bt, col, THEME_BUTTON_FACE);
+        }
 
         /* Clock: real time (HH:MM) from the DS3231 RTC if it's set,
          * otherwise fall back to system uptime. */

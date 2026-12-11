@@ -33,19 +33,19 @@
 
 /* Layout */
 #define FND_PAD              8
-#define FND_LABEL_W         90
+#define FND_LABEL_W         76
 #define FND_FIELD_H         20
 #define FND_FIELD_GAP        4
-#define FND_BTN_W           90
+#define FND_BTN_W           76
 #define FND_BTN_H           23
 #define FND_BTN_GAP          4
 
 /* Find-only client area */
-#define FND_FIND_CLIENT_W   360
+#define FND_FIND_CLIENT_W   300
 #define FND_FIND_CLIENT_H   100
 
 /* Replace client area (taller) */
-#define FND_REPL_CLIENT_W   360
+#define FND_REPL_CLIENT_W   300
 #define FND_REPL_CLIENT_H   130
 
 /*==========================================================================

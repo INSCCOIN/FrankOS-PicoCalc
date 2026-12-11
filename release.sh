@@ -6,7 +6,7 @@
 # Usage: ./release.sh [VERSION]
 #   VERSION  - version string (e.g. "1.01"), prompted interactively if omitted
 #
-# Output: frankos_m2_A_BB_hdmi.uf2  and  frankos_m2_A_BB_vga.uf2
+# Output: frankos_picocalc_A_BB.uf2  (ClockworkPi PicoCalc, Pico 2 W)
 #   A  = Major version
 #   BB = Minor version (zero-padded)
 #
@@ -97,13 +97,13 @@ echo "$MAJOR $MINOR" > "$VERSION_FILE"
 RELEASE_DIR="$SCRIPT_DIR/release"
 mkdir -p "$RELEASE_DIR"
 
-# Build both HDMI and VGA variants
-VARIANTS=("DVI:hdmi" "VGA:vga")
+# Single PicoCalc variant (the suffix field is kept for the loop below)
+VARIANTS=("PICOCALC:picocalc")
 
 for variant in "${VARIANTS[@]}"; do
     CMAKE_VAL="${variant%%:*}"
     SUFFIX="${variant##*:}"
-    OUTPUT_NAME="frankos_m2_${VERSION}_${SUFFIX}.uf2"
+    OUTPUT_NAME="frankos_${SUFFIX}_${VERSION}.uf2"
 
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -116,7 +116,7 @@ for variant in "${VARIANTS[@]}"; do
     cd build
 
     # Configure with CMake
-    cmake .. -DFRANK_DISPLAY="$CMAKE_VAL" -DUSB_HID_ENABLED=1 > /dev/null 2>&1
+    cmake .. -DUSB_HID_ENABLED=1 > /dev/null 2>&1
 
     # Build
     if make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4) > /dev/null 2>&1; then
@@ -148,7 +148,7 @@ echo ""
 echo "Release files:"
 for variant in "${VARIANTS[@]}"; do
     SUFFIX="${variant##*:}"
-    OUTPUT_NAME="frankos_m2_${VERSION}_${SUFFIX}.uf2"
+    OUTPUT_NAME="frankos_${SUFFIX}_${VERSION}.uf2"
     ls -la "$RELEASE_DIR/$OUTPUT_NAME" 2>/dev/null | awk '{print "  " $9 " (" $5 " bytes)"}'
 done
 echo ""

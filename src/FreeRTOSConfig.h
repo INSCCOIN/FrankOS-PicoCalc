@@ -24,15 +24,13 @@
 /* Memory */
 #define configSUPPORT_DYNAMIC_ALLOCATION        1
 #define configSUPPORT_STATIC_ALLOCATION         1
-#if DISPHSTX_USE_VGA
-#define configTOTAL_HEAP_SIZE                   ((size_t)(120 * 1024))
-#else
-#define configTOTAL_HEAP_SIZE                   ((size_t)(135 * 1024))
-#endif
+/* The PicoCalc build has no PSRAM, so apps live in this heap.  The 320x320
+ * framebuffer and LCD driver use ~77 KB less SRAM than the HDMI build. */
+#define configTOTAL_HEAP_SIZE                   ((size_t)(200 * 1024))
 #define configAPPLICATION_ALLOCATED_HEAP        0
 
 /* CPU */
-#define configCPU_CLOCK_HZ                      504000000
+#define configCPU_CLOCK_HZ                      252000000
 #define configMAX_SYSCALL_INTERRUPT_PRIORITY     16  /* priority 1 shifted left by 4 for Cortex-M33 */
 #define configKERNEL_INTERRUPT_PRIORITY          (255)
 

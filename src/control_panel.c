@@ -20,6 +20,7 @@
 #include "taskbar.h"
 #include "lang.h"
 #include "board_config.h"
+#include "pc_kbd.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "hardware/clocks.h"
@@ -60,7 +61,9 @@ extern void desktop_set_bg_color(uint8_t color);
  * Control Panel main window
  *=========================================================================*/
 
-#define CP_ITEMS      5
+#define CP_ITEMS      6
+#define CP_COLS       3          /* grid columns (fits the 320px screen) */
+#define CP_ROWS      ((CP_ITEMS + CP_COLS - 1) / CP_COLS)
 #define CP_CELL_W    76
 #define CP_CELL_H    56
 #define CP_ICON_SIZE 32
@@ -80,8 +83,15 @@ static cp_state_t cp_state;
 
 /* Label string IDs for each CP item */
 static const int cp_str_ids[CP_ITEMS] = {
-    STR_DESKTOP, STR_SYSTEM, STR_MOUSE, STR_FREQUENCIES, STR_LANGUAGE
+    STR_DESKTOP, STR_SYSTEM, STR_MOUSE, STR_FREQUENCIES, STR_LANGUAGE, -1
 };
+
+static const char *cp_label(int i) {
+    return cp_str_ids[i] < 0 ? "PicoCalc" : L(cp_str_ids[i]);
+}
+
+static inline int cp_cell_x(int i) { return CP_MARGIN_X + (i % CP_COLS) * CP_CELL_W; }
+static inline int cp_cell_y(int i) { return CP_MARGIN_Y + (i / CP_COLS) * CP_CELL_H; }
 
 static const uint8_t *cp_icons[CP_ITEMS];
 
@@ -91,6 +101,7 @@ static void cp_open_system(void);
 static void cp_open_mouse(void);
 static void cp_open_freq(void);
 static void cp_open_lang(void);
+static void cp_open_picocalc(void);
 static void cp_open_applet(int idx) {
     switch (idx) {
     case 0: cp_open_display(); break;
@@ -98,15 +109,16 @@ static void cp_open_applet(int idx) {
     case 2: cp_open_mouse();   break;
     case 3: cp_open_freq();    break;
     case 4: cp_open_lang();    break;
+    case 5: cp_open_picocalc(); break;
     }
 }
 
 /* Grid hit-test: returns item index or -1 */
 static int cp_hit(int16_t x, int16_t y) {
-    /* Items laid out left-to-right */
+    /* Items laid out in a CP_COLS-wide grid */
     for (int i = 0; i < CP_ITEMS; i++) {
-        int cx = CP_MARGIN_X + i * CP_CELL_W;
-        int cy = CP_MARGIN_Y;
+        int cx = cp_cell_x(i);
+        int cy = cp_cell_y(i);
         if (x >= cx && x < cx + CP_CELL_W &&
             y >= cy && y < cy + CP_CELL_H)
             return i;
@@ -164,6 +176,16 @@ static bool cp_event(hwnd_t hwnd, const window_event_t *ev) {
             wm_invalidate(hwnd);
             return true;
         }
+        if (ev->key.scancode == 0x51 /* Down */) {
+            if (st->selected + CP_COLS < CP_ITEMS) st->selected += CP_COLS;
+            wm_invalidate(hwnd);
+            return true;
+        }
+        if (ev->key.scancode == 0x52 /* Up */) {
+            if (st->selected >= CP_COLS) st->selected -= CP_COLS;
+            wm_invalidate(hwnd);
+            return true;
+        }
         break;
 
     default:
@@ -178,8 +200,8 @@ static void cp_paint(hwnd_t hwnd) {
     wd_clear(COLOR_WHITE);
 
     for (int i = 0; i < CP_ITEMS; i++) {
-        int cx = CP_MARGIN_X + i * CP_CELL_W;
-        int cy = CP_MARGIN_Y;
+        int cx = cp_cell_x(i);
+        int cy = cp_cell_y(i);
 
         /* Draw 32x32 icon centered in cell */
         int icon_x = cx + (CP_CELL_W - CP_ICON_SIZE) / 2;
@@ -188,7 +210,7 @@ static void cp_paint(hwnd_t hwnd) {
             wd_icon_32(icon_x, icon_y, cp_icons[i]);
 
         /* Draw label centered below icon */
-        const char *label = L(cp_str_ids[i]);
+        const char *label = cp_label(i);
         int tw = gfx_utf8_charcount(label) * FONT_UI_WIDTH;
         int text_x = cx + (CP_CELL_W - tw) / 2;
         int text_y = icon_y + CP_ICON_SIZE + 2;
@@ -213,19 +235,20 @@ hwnd_t control_panel_create(void) {
     cp_icons[2] = cp_mouse_icon32;
     cp_icons[3] = cp_freq_icon32;
     cp_icons[4] = cp_lang_icon32;
+    cp_icons[5] = cp_disp_icon32;
 
     memset(&cp_state, 0, sizeof(cp_state));
     cp_state.selected = 0;
     cp_state.last_click_idx = -1;
 
-    int w = CP_MARGIN_X * 2 + CP_ITEMS * CP_CELL_W + THEME_BORDER_WIDTH * 2;
-    int h = CP_MARGIN_Y * 2 + CP_CELL_H + THEME_TITLE_HEIGHT + THEME_BORDER_WIDTH * 2;
+    int w = CP_MARGIN_X * 2 + CP_COLS * CP_CELL_W + THEME_BORDER_WIDTH * 2;
+    int h = CP_MARGIN_Y * 2 + CP_ROWS * CP_CELL_H + THEME_TITLE_HEIGHT + THEME_BORDER_WIDTH * 2;
 
     wm_set_pending_icon(cp_icon16);
     wm_set_pending_icon32(cp_icon32);
 
     hwnd_t hwnd = wm_create_window(
-        60, 60, w, h,
+        20, 20, w, h,
         L(STR_CONTROL_PANEL), WSTYLE_DEFAULT,
         cp_event, cp_paint);
 
@@ -490,7 +513,7 @@ static void cp_open_display(void) {
 
     wm_set_pending_icon(cp_icon16);
     hwnd_t hwnd = wm_create_window(
-        110, 70, DISP_W, DISP_H,
+        30, 20, DISP_W, DISP_H,
         L(STR_DESKTOP_PROPS), WSTYLE_DIALOG,
         disp_event, disp_paint);
     if (hwnd == HWND_NULL) return;
@@ -510,7 +533,7 @@ static void cp_open_display(void) {
 extern bool sdcard_is_mounted(void);
 
 #define SYS_W  280
-#define SYS_H  310
+#define SYS_H  290
 
 #define STARTUP_PATH   "/fos/.startup"
 
@@ -778,7 +801,7 @@ static void cp_open_system(void) {
 
     wm_set_pending_icon(cp_icon16);
     hwnd_t hwnd = wm_create_window(
-        120, 60, SYS_W, SYS_H,
+        20, 0, SYS_W, SYS_H,
         L(STR_SYSTEM_PROPS), WSTYLE_DIALOG,
         sys_event, sys_paint);
     if (hwnd == HWND_NULL) return;
@@ -1007,7 +1030,7 @@ static void cp_open_mouse(void) {
 
     wm_set_pending_icon(cp_icon16);
     hwnd_t hwnd = wm_create_window(
-        90, 70, MOUSE_W, MOUSE_H,
+        30, 30, MOUSE_W, MOUSE_H,
         L(STR_MOUSE_PROPS), WSTYLE_DIALOG,
         mouse_event, mouse_paint);
     if (hwnd == HWND_NULL) return;
@@ -1231,7 +1254,7 @@ static void cp_open_freq(void) {
 
     wm_set_pending_icon(cp_icon16);
     hwnd_t hwnd = wm_create_window(
-        80, 50, FREQ_W, FREQ_H,
+        30, 10, FREQ_W, FREQ_H,
         L(STR_FREQUENCIES), WSTYLE_DIALOG,
         freq_event, freq_paint);
     if (hwnd == HWND_NULL) return;
@@ -1341,7 +1364,7 @@ static void cp_open_lang(void) {
     int16_t w = 200 + 2 * THEME_BORDER_WIDTH;
     int16_t h = 180 + THEME_TITLE_HEIGHT + 2 * THEME_BORDER_WIDTH;
     hwnd_t hwnd = wm_create_window(
-        180, 120, w, h, L(STR_LANGUAGE_PROPS),
+        60, 40, w, h, L(STR_LANGUAGE_PROPS),
         WSTYLE_DIALOG, lang_event, lang_paint);
     if (hwnd == HWND_NULL) return;
     window_t *win = wm_get_window(hwnd);
@@ -1351,3 +1374,189 @@ static void cp_open_lang(void) {
     taskbar_invalidate();
 }
 
+
+/*==========================================================================
+ * PicoCalc — LCD / keyboard backlight and battery
+ *=========================================================================*/
+
+typedef struct {
+    hwnd_t   hwnd;
+    slider_t lcd;
+    slider_t kbd;
+    uint8_t  orig_lcd, orig_kbd;
+    uint8_t  focus;      /* 0=LCD, 1=keyboard, 2=OK, 3=Cancel */
+} pc_applet_t;
+
+static pc_applet_t pc_app;
+
+#define PC_W        260
+#define PC_H        200
+#define PC_SL_X      20
+#define PC_SL_W     210
+#define PC_SL_H      16
+#define PC_LCD_Y     58
+#define PC_KBD_Y    104
+
+static void pc_apply_live(pc_applet_t *p) {
+    pc_kbd_request_lcd_backlight((uint8_t)p->lcd.value);
+    pc_kbd_request_kbd_backlight((uint8_t)p->kbd.value);
+}
+
+static void pc_close(hwnd_t hwnd, bool save) {
+    pc_applet_t *p = &pc_app;
+    if (save) {
+        settings_t *set = settings_get();
+        set->lcd_backlight = (uint8_t)p->lcd.value;
+        set->kbd_backlight = (uint8_t)p->kbd.value;
+        settings_save();
+    } else {
+        pc_kbd_request_lcd_backlight(p->orig_lcd);
+        pc_kbd_request_kbd_backlight(p->orig_kbd);
+    }
+    wm_destroy_window(hwnd);
+    memset(p, 0, sizeof(*p));
+    taskbar_invalidate();
+}
+
+static bool pc_event(hwnd_t hwnd, const window_event_t *ev) {
+    pc_applet_t *p = &pc_app;
+    int client_w = PC_W - THEME_BORDER_WIDTH * 2;
+    int client_h = PC_H - THEME_TITLE_HEIGHT - THEME_BORDER_WIDTH * 2;
+    int btn_y = client_h - APPLET_BTN_H - 8;
+    int ok_x = client_w - APPLET_BTN_W * 2 - APPLET_BTN_GAP - 10;
+    int cancel_x = ok_x + APPLET_BTN_W + APPLET_BTN_GAP;
+
+    switch (ev->type) {
+    case WM_CLOSE:
+        pc_close(hwnd, false);
+        return true;
+
+    case WM_LBUTTONDOWN:
+    case WM_MOUSEMOVE: {
+        int32_t v;
+        bool changed = slider_event(&p->lcd, ev, &v);
+        changed |= slider_event(&p->kbd, ev, &v);
+        if (changed) {
+            pc_apply_live(p);
+            wm_invalidate(hwnd);
+        }
+        return true;
+    }
+
+    case WM_LBUTTONUP: {
+        slider_event(&p->lcd, ev, NULL);
+        slider_event(&p->kbd, ev, NULL);
+        int16_t mx = ev->mouse.x, my = ev->mouse.y;
+        if (btn_hit(mx, my, ok_x, btn_y, APPLET_BTN_W, APPLET_BTN_H))
+            pc_close(hwnd, true);
+        else if (btn_hit(mx, my, cancel_x, btn_y, APPLET_BTN_W, APPLET_BTN_H))
+            pc_close(hwnd, false);
+        return true;
+    }
+
+    case WM_KEYDOWN: {
+        uint8_t sc = ev->key.scancode;
+        if (sc == 0x29) { pc_close(hwnd, false); return true; }      /* Esc */
+        if (sc == 0x2B || sc == 0x51) {                               /* Tab / Down */
+            p->focus = (p->focus + 1) % 4;
+            wm_invalidate(hwnd);
+            return true;
+        }
+        if (sc == 0x52) {                                             /* Up */
+            p->focus = (p->focus + 3) % 4;
+            wm_invalidate(hwnd);
+            return true;
+        }
+        if ((sc == 0x50 || sc == 0x4F) && p->focus < 2) {             /* Left / Right */
+            slider_t *sl = p->focus == 0 ? &p->lcd : &p->kbd;
+            int32_t v = sl->value + (sc == 0x4F ? 16 : -16);
+            if (v < sl->min_val) v = sl->min_val;
+            if (v > sl->max_val) v = sl->max_val;
+            sl->value = v;
+            pc_apply_live(p);
+            wm_invalidate(hwnd);
+            return true;
+        }
+        if (sc == 0x28) {                                             /* Enter */
+            pc_close(hwnd, p->focus != 3);
+            return true;
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+    return false;
+}
+
+static void pc_paint(hwnd_t hwnd) {
+    pc_applet_t *p = &pc_app;
+    int client_w = PC_W - THEME_BORDER_WIDTH * 2;
+    int client_h = PC_H - THEME_TITLE_HEIGHT - THEME_BORDER_WIDTH * 2;
+    char buf[48];
+
+    wd_begin(hwnd);
+    wd_clear(THEME_BUTTON_FACE);
+
+    bool charging = false;
+    int pct = pc_kbd_battery_cached(&charging);
+    if (pct < 0)
+        snprintf(buf, sizeof(buf), "Battery: unknown");
+    else
+        snprintf(buf, sizeof(buf), "Battery: %d%%%s", pct,
+                 charging ? " (charging)" : "");
+    wd_text_ui(PC_SL_X, 10, buf, COLOR_BLACK, THEME_BUTTON_FACE);
+
+    snprintf(buf, sizeof(buf), "%sScreen backlight: %ld",
+             p->focus == 0 ? "> " : "", (long)p->lcd.value);
+    wd_text_ui(PC_SL_X, PC_LCD_Y - 16, buf, COLOR_BLACK, THEME_BUTTON_FACE);
+    slider_paint(&p->lcd);
+
+    snprintf(buf, sizeof(buf), "%sKeyboard backlight: %ld",
+             p->focus == 1 ? "> " : "", (long)p->kbd.value);
+    wd_text_ui(PC_SL_X, PC_KBD_Y - 16, buf, COLOR_BLACK, THEME_BUTTON_FACE);
+    slider_paint(&p->kbd);
+
+    int btn_y = client_h - APPLET_BTN_H - 8;
+    int ok_x = client_w - APPLET_BTN_W * 2 - APPLET_BTN_GAP - 10;
+    int cancel_x = ok_x + APPLET_BTN_W + APPLET_BTN_GAP;
+    wd_button(ok_x, btn_y, APPLET_BTN_W, APPLET_BTN_H,
+              L(STR_OK), p->focus == 2, false);
+    wd_button(cancel_x, btn_y, APPLET_BTN_W, APPLET_BTN_H,
+              L(STR_CANCEL), p->focus == 3, false);
+
+    wd_end();
+}
+
+static void cp_open_picocalc(void) {
+    if (pc_app.hwnd) {
+        wm_set_focus(pc_app.hwnd);
+        return;
+    }
+    memset(&pc_app, 0, sizeof(pc_app));
+    pc_app.orig_lcd = pc_kbd_lcd_backlight();
+    pc_app.orig_kbd = pc_kbd_kbd_backlight();
+
+    slider_init(&pc_app.lcd, true);
+    slider_set_range(&pc_app.lcd, 16, 255, 16);   /* never fully dark */
+    slider_set_rect(&pc_app.lcd, PC_SL_X, PC_LCD_Y, PC_SL_W, PC_SL_H);
+    pc_app.lcd.value = pc_app.orig_lcd < 16 ? 16 : pc_app.orig_lcd;
+
+    slider_init(&pc_app.kbd, true);
+    slider_set_range(&pc_app.kbd, 0, 255, 16);
+    slider_set_rect(&pc_app.kbd, PC_SL_X, PC_KBD_Y, PC_SL_W, PC_SL_H);
+    pc_app.kbd.value = pc_app.orig_kbd;
+
+    wm_set_pending_icon(cp_icon16);
+    hwnd_t hwnd = wm_create_window(
+        30, 30, PC_W, PC_H,
+        "PicoCalc", WSTYLE_DIALOG,
+        pc_event, pc_paint);
+    if (hwnd == HWND_NULL) return;
+    window_t *win = wm_get_window(hwnd);
+    if (win) win->bg_color = THEME_BUTTON_FACE;
+    pc_app.hwnd = hwnd;
+    wm_set_focus(hwnd);
+    taskbar_invalidate();
+}

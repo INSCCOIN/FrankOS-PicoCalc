@@ -1,20 +1,20 @@
 /*
- * FRANK OS — I2S Audio Driver (PIO1 + DMA ping-pong)
- * Ported from murmgenesis by Mikhail Matveev
+ * FRANK OS — Audio output, PicoCalc PWM backend (DMA ping-pong)
  *
- * Uses two DMA channels in ping-pong configuration:
- * - Channel A plays buffer 0, then triggers channel B
- * - Channel B plays buffer 1, then triggers channel A
+ * Keeps the i2s_* API of the HDMI build's I2S driver so the mixer (snd.c)
+ * and apps are unchanged, but drives the PicoCalc speakers instead:
  *
- * Each channel completion raises DMA_IRQ_0; the IRQ handler re-arms the
- * completed channel (reset read addr + transfer count) and marks its buffer
- * free for the CPU to refill.
+ *   GP26 (left)  = PWM slice 5 channel A
+ *   GP27 (right) = PWM slice 5 channel B
  *
- * Hardware constraints (M2 board):
- *   PIO0  — reserved for PS/2 keyboard/mouse
- *   PIO1  — used here for I2S
- *   DMA 14/15 + DMA_IRQ_1 — reserved for DispHSTX (Core 1)
- *   DMA 10/11 + DMA_IRQ_0 — used here for audio (Core 0)
+ * Both channels live in one PWM compare register (A = bits 15:0,
+ * B = bits 31:16), which matches the in-memory layout of a stereo int16
+ * frame.  So each buffer is converted in place from signed samples to PWM
+ * levels, and one 32-bit DMA write per frame, paced by a DMA timer at the
+ * sample rate, updates both speakers.
+ *
+ * Two DMA channels play buffer 0 and buffer 1 alternately (each chains to
+ * the other).  On completion DMA_IRQ_0 refills/re-arms the finished one.
  *
  * Copyright (c) 2026 Mikhail Matveev <xtreme@rh1.tech>
  * https://rh1.tech
@@ -24,7 +24,6 @@
 
 #include "audio.h"
 #include "board_config.h"
-#include "audio_i2s.pio.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -32,13 +31,13 @@
 #include "pico/stdlib.h"
 #include "hardware/gpio.h"
 #include "hardware/dma.h"
+#include "hardware/pwm.h"
 #include "hardware/clocks.h"
 #include "hardware/sync.h"
 #include "hardware/irq.h"
-#include "hardware/resets.h"
 
 /*==========================================================================
- * Constants — keep audio away from DispHSTX (DMA 14/15, DMA_IRQ_1)
+ * Constants
  *==========================================================================*/
 
 #define AUDIO_DMA_IRQ     DMA_IRQ_0
@@ -52,6 +51,12 @@
  * 1152 accommodates a full MPEG1 Layer 3 frame for direct-write mode. */
 #define DMA_BUFFER_MAX_SAMPLES 1152
 
+/* PWM resolution: 10 bits.  At 252 MHz the carrier is ~246 kHz, well
+ * above hearing; the speaker amplifier filters it out. */
+#define PWM_BITS          10
+#define PWM_TOP           ((1u << PWM_BITS) - 1u)
+#define PWM_SHIFT         (16 - PWM_BITS)
+
 static uint32_t __attribute__((aligned(4)))
     dma_buffers[DMA_BUFFER_COUNT][DMA_BUFFER_MAX_SAMPLES];
 
@@ -64,10 +69,10 @@ static volatile int preroll_count = 0;
 
 static int  dma_channel_a = -1;
 static int  dma_channel_b = -1;
-static PIO  audio_pio;
-static uint audio_sm;
-static uint pio_program_offset;
+static int  dma_timer = -1;
+static uint pwm_slice;
 static uint32_t dma_transfer_count;
+static uint8_t  cur_volume;
 
 static volatile bool audio_running = false;
 
@@ -76,96 +81,117 @@ static i2s_fill_cb_t fill_callback = NULL;
 static void audio_dma_irq_handler(void);
 
 /*==========================================================================
- * i2s_init — PIO1 + DMA ping-pong setup
+ * Helpers
+ *==========================================================================*/
+
+/* Signed stereo frames → PWM compare values (in place). */
+static void __not_in_flash_func(convert_to_pwm)(uint32_t *buf, uint32_t frames,
+                                                uint8_t volume) {
+    for (uint32_t i = 0; i < frames; i++) {
+        uint32_t w = buf[i];
+        int32_t l = (int16_t)(w & 0xFFFF);
+        int32_t r = (int16_t)(w >> 16);
+        if (volume) { l >>= volume; r >>= volume; }
+        uint32_t lv = (uint32_t)(l + 32768) >> PWM_SHIFT;
+        uint32_t rv = (uint32_t)(r + 32768) >> PWM_SHIFT;
+        buf[i] = lv | (rv << 16);
+    }
+}
+
+static void fill_silence(uint32_t *buf, uint32_t frames) {
+    uint32_t mid = (PWM_TOP + 1) / 2;
+    uint32_t w = mid | (mid << 16);
+    for (uint32_t i = 0; i < frames; i++) buf[i] = w;
+}
+
+/* Find X/Y (16-bit each) with clk_sys * X / Y closest to `rate`. */
+static void dma_timer_pick(uint32_t rate, uint16_t *num, uint16_t *den) {
+    uint32_t sys = clock_get_hz(clk_sys);
+    uint64_t best_err = UINT64_MAX;
+    uint16_t bx = 1, by = 0xFFFF;
+    for (uint32_t y = 1; y <= 0xFFFF; y++) {
+        uint64_t x = ((uint64_t)rate * y + sys / 2) / sys;
+        if (x == 0 || x > 0xFFFF || x > y) continue;
+        uint64_t got = (uint64_t)sys * x / y;
+        uint64_t err = got > rate ? got - rate : rate - got;
+        if (err < best_err) {
+            best_err = err; bx = (uint16_t)x; by = (uint16_t)y;
+            if (err == 0) break;
+        }
+    }
+    *num = bx;
+    *den = by;
+}
+
+/*==========================================================================
+ * i2s_init — PWM + DMA ping-pong setup
  *==========================================================================*/
 void i2s_init(i2s_config_t *config) {
-    audio_pio = config->pio;
-    dma_transfer_count = config->dma_trans_count;
-
-    /* Full hardware reset of PIO1 (PS/2 uses PIO0, HSTX is separate) */
-    reset_block(RESETS_RESET_PIO1_BITS);
-    unreset_block_wait(RESETS_RESET_PIO1_BITS);
-
-    /* Clear audio DMA IRQ flags */
-    dma_hw->ints0 = (1u << AUDIO_DMA_CH_A) | (1u << AUDIO_DMA_CH_B);
-
-    /* Configure GPIO pins for PIO1 */
-    gpio_set_function(config->data_pin, GPIO_FUNC_PIO1);
-    gpio_set_function(config->clock_pin_base, GPIO_FUNC_PIO1);
-    gpio_set_function(config->clock_pin_base + 1, GPIO_FUNC_PIO1);
-
-    gpio_set_drive_strength(config->data_pin, GPIO_DRIVE_STRENGTH_12MA);
-    gpio_set_drive_strength(config->clock_pin_base, GPIO_DRIVE_STRENGTH_12MA);
-    gpio_set_drive_strength(config->clock_pin_base + 1, GPIO_DRIVE_STRENGTH_12MA);
-
-    /* Claim a state machine on PIO1 */
-    audio_sm = pio_claim_unused_sm(audio_pio, true);
-    config->sm = audio_sm;
-
-    /* Load PIO program */
-    pio_program_offset = pio_add_program(audio_pio, &audio_i2s_program);
-    audio_i2s_program_init(audio_pio, audio_sm, pio_program_offset,
-                           config->data_pin, config->clock_pin_base);
-
-    /* Drain the TX FIFO */
-    pio_sm_clear_fifos(audio_pio, audio_sm);
-
-    /* Set clock divider for the requested sample rate */
-    uint32_t sys_clk = clock_get_hz(clk_sys);
-    uint32_t divider = sys_clk * 4 / config->sample_freq;
-    pio_sm_set_clkdiv_int_frac(audio_pio, audio_sm,
-                                divider >> 8u, divider & 0xffu);
-
-    /* Clamp transfer count to static buffer size */
     dma_transfer_count = config->dma_trans_count;
     if (dma_transfer_count == 0) dma_transfer_count = 1;
     if (dma_transfer_count > DMA_BUFFER_MAX_SAMPLES)
         dma_transfer_count = DMA_BUFFER_MAX_SAMPLES;
     config->dma_trans_count = (uint16_t)dma_transfer_count;
+    cur_volume = config->volume;
 
-    /* Silence the DMA buffers */
-    memset(dma_buffers, 0, sizeof(dma_buffers));
+    /* PWM on both speaker pins (same slice) */
+    pwm_slice = pwm_gpio_to_slice_num(AUDIO_PWM_PIN_L);
+    gpio_set_function(AUDIO_PWM_PIN_L, GPIO_FUNC_PWM);
+    gpio_set_function(AUDIO_PWM_PIN_R, GPIO_FUNC_PWM);
+    pwm_config pc = pwm_get_default_config();
+    pwm_config_set_clkdiv_int(&pc, 1);
+    pwm_config_set_wrap(&pc, PWM_TOP);
+    pwm_init(pwm_slice, &pc, false);
+    pwm_set_both_levels(pwm_slice, (PWM_TOP + 1) / 2, (PWM_TOP + 1) / 2);
+    pwm_set_enabled(pwm_slice, true);
+
+    /* DMA pacing timer at the sample rate */
+    if (dma_timer < 0) dma_timer = dma_claim_unused_timer(true);
+    uint16_t num, den;
+    dma_timer_pick(config->sample_freq ? config->sample_freq : 44100, &num, &den);
+    dma_timer_set_fraction((uint)dma_timer, num, den);
+
+    fill_silence(dma_buffers[0], DMA_BUFFER_MAX_SAMPLES);
+    fill_silence(dma_buffers[1], DMA_BUFFER_MAX_SAMPLES);
     config->dma_buf = (uint16_t *)(void *)dma_buffers[0];
 
-    /* Claim fixed DMA channels (abort first in case of leftover state) */
+    /* Claim fixed DMA channels (reclaim cleanly after a deinit) */
     dma_channel_abort(AUDIO_DMA_CH_A);
     dma_channel_abort(AUDIO_DMA_CH_B);
     while (dma_channel_is_busy(AUDIO_DMA_CH_A) ||
            dma_channel_is_busy(AUDIO_DMA_CH_B)) {
         tight_loop_contents();
     }
-    dma_channel_unclaim(AUDIO_DMA_CH_A);
-    dma_channel_unclaim(AUDIO_DMA_CH_B);
+    if (dma_channel_is_claimed(AUDIO_DMA_CH_A)) dma_channel_unclaim(AUDIO_DMA_CH_A);
+    if (dma_channel_is_claimed(AUDIO_DMA_CH_B)) dma_channel_unclaim(AUDIO_DMA_CH_B);
     dma_channel_claim(AUDIO_DMA_CH_A);
     dma_channel_claim(AUDIO_DMA_CH_B);
     dma_channel_a = AUDIO_DMA_CH_A;
     dma_channel_b = AUDIO_DMA_CH_B;
     config->dma_channel = (uint8_t)dma_channel_a;
 
-    /* Configure DMA channels in ping-pong chain */
+    uint dreq = dma_get_timer_dreq((uint)dma_timer);
+    volatile void *dst = &pwm_hw->slice[pwm_slice].cc;
+
     dma_channel_config cfg_a = dma_channel_get_default_config(dma_channel_a);
+    channel_config_set_transfer_data_size(&cfg_a, DMA_SIZE_32);
     channel_config_set_read_increment(&cfg_a, true);
     channel_config_set_write_increment(&cfg_a, false);
-    channel_config_set_transfer_data_size(&cfg_a, DMA_SIZE_32);
-    channel_config_set_dreq(&cfg_a, pio_get_dreq(audio_pio, audio_sm, true));
+    channel_config_set_dreq(&cfg_a, dreq);
     channel_config_set_chain_to(&cfg_a, dma_channel_b);
 
     dma_channel_config cfg_b = dma_channel_get_default_config(dma_channel_b);
+    channel_config_set_transfer_data_size(&cfg_b, DMA_SIZE_32);
     channel_config_set_read_increment(&cfg_b, true);
     channel_config_set_write_increment(&cfg_b, false);
-    channel_config_set_transfer_data_size(&cfg_b, DMA_SIZE_32);
-    channel_config_set_dreq(&cfg_b, pio_get_dreq(audio_pio, audio_sm, true));
+    channel_config_set_dreq(&cfg_b, dreq);
     channel_config_set_chain_to(&cfg_b, dma_channel_a);
 
-    dma_channel_configure(dma_channel_a, &cfg_a,
-                          &audio_pio->txf[audio_sm],
+    dma_channel_configure(dma_channel_a, &cfg_a, dst,
                           dma_buffers[0], dma_transfer_count, false);
-
-    dma_channel_configure(dma_channel_b, &cfg_b,
-                          &audio_pio->txf[audio_sm],
+    dma_channel_configure(dma_channel_b, &cfg_b, dst,
                           dma_buffers[1], dma_transfer_count, false);
 
-    /* Set up DMA_IRQ_0 handler (DispHSTX uses DMA_IRQ_1 on Core 1) */
     irq_set_exclusive_handler(AUDIO_DMA_IRQ, audio_dma_irq_handler);
     irq_set_priority(AUDIO_DMA_IRQ, 0x80);
     irq_set_enabled(AUDIO_DMA_IRQ, true);
@@ -174,31 +200,20 @@ void i2s_init(i2s_config_t *config) {
     dma_channel_set_irq0_enabled(dma_channel_a, true);
     dma_channel_set_irq0_enabled(dma_channel_b, true);
 
-    /* Enable the PIO state machine */
-    pio_sm_set_enabled(audio_pio, audio_sm, true);
-
-    /* Initialize playback state */
     preroll_count = 0;
     dma_buffers_free_mask = (1u << DMA_BUFFER_COUNT) - 1u;  /* both free */
     audio_running = false;
 }
 
 /*==========================================================================
- * i2s_deinit — clean teardown of PIO + DMA resources
+ * i2s_deinit — clean teardown of PWM + DMA resources
  *==========================================================================*/
 void i2s_deinit(i2s_config_t *config) {
     (void)config;
 
-    /* 1. Stop producing new audio */
     audio_running = false;
-
-    /* 2. Stop PIO state machine */
-    pio_sm_set_enabled(audio_pio, audio_sm, false);
-
-    /* 3. Disable DMA IRQ */
     irq_set_enabled(AUDIO_DMA_IRQ, false);
 
-    /* 4. Abort and unclaim both DMA channels, clear IRQ flags */
     if (dma_channel_a >= 0) {
         dma_channel_set_irq0_enabled(dma_channel_a, false);
         dma_channel_abort(dma_channel_a);
@@ -206,7 +221,6 @@ void i2s_deinit(i2s_config_t *config) {
         dma_channel_unclaim(dma_channel_a);
         dma_channel_a = -1;
     }
-
     if (dma_channel_b >= 0) {
         dma_channel_set_irq0_enabled(dma_channel_b, false);
         dma_channel_abort(dma_channel_b);
@@ -215,68 +229,40 @@ void i2s_deinit(i2s_config_t *config) {
         dma_channel_b = -1;
     }
 
-    /* 5. Release PIO resources so subsequent i2s_init() can reclaim them */
-    pio_sm_unclaim(audio_pio, audio_sm);
-    pio_remove_program(audio_pio, &audio_i2s_program, pio_program_offset);
+    /* Park the speakers at mid-level (silence) */
+    pwm_set_both_levels(pwm_slice, (PWM_TOP + 1) / 2, (PWM_TOP + 1) / 2);
 
-    /* 6. Reset state variables */
     dma_buffers_free_mask = (1u << DMA_BUFFER_COUNT) - 1u;
     preroll_count = 0;
 }
 
 /*==========================================================================
- * i2s_dma_write — fill a free buffer and kick off DMA when pre-roll is done
+ * Buffer claim / submit (shared by blocking and non-blocking writers)
  *==========================================================================*/
-void i2s_dma_write(i2s_config_t *config, const int16_t *samples) {
-    uint32_t sample_count = dma_transfer_count;
+static bool claim_buffer(uint8_t *out_idx) {
+    uint32_t irq_state = save_and_disable_interrupts();
+    uint32_t free_mask = dma_buffers_free_mask;
+    bool ok = false;
+    uint8_t idx = 0;
 
-    /* Wait for a free buffer, then claim it (atomically vs DMA IRQ) */
-    uint8_t buf_index = 0;
-    while (true) {
-        uint32_t irq_state = save_and_disable_interrupts();
-        uint32_t free_mask = dma_buffers_free_mask;
-
-        if (!audio_running) {
-            /* Pre-roll fills buffer 0 then buffer 1 */
-            buf_index = (uint8_t)preroll_count;
-            if (buf_index < DMA_BUFFER_COUNT &&
-                (free_mask & (1u << buf_index))) {
-                dma_buffers_free_mask &= ~(1u << buf_index);
-                restore_interrupts(irq_state);
-                break;
-            }
-        } else {
-            if (free_mask) {
-                buf_index = (free_mask & 1u) ? 0 : 1;
-                dma_buffers_free_mask &= ~(1u << buf_index);
-                restore_interrupts(irq_state);
-                break;
-            }
-        }
-
-        restore_interrupts(irq_state);
-        tight_loop_contents();
+    if (!audio_running) {
+        idx = (uint8_t)preroll_count;
+        if (idx < DMA_BUFFER_COUNT && (free_mask & (1u << idx))) ok = true;
+    } else if (free_mask) {
+        idx = (free_mask & 1u) ? 0 : 1;
+        ok = true;
     }
+    if (ok) dma_buffers_free_mask &= ~(1u << idx);
+    restore_interrupts(irq_state);
+    *out_idx = idx;
+    return ok;
+}
 
+static void submit_buffer(i2s_config_t *config, uint8_t buf_index,
+                          const int16_t *samples) {
     uint32_t *write_ptr = dma_buffers[buf_index];
-    int16_t  *write_ptr16 = (int16_t *)(void *)write_ptr;
-
-    if (config->volume == 0) {
-        memcpy(write_ptr, samples, sample_count * sizeof(uint32_t));
-    } else {
-        /* Volume adjustment: right-shift each 16-bit sample */
-        for (uint32_t i = 0; i < sample_count * 2; i++) {
-            write_ptr16[i] = samples[i] >> config->volume;
-        }
-    }
-
-    /* Pad remainder with silence */
-    if (sample_count < dma_transfer_count) {
-        memset(&write_ptr[sample_count], 0,
-               (dma_transfer_count - sample_count) * sizeof(uint32_t));
-    }
-
-    /* Memory barrier — ensure writes are visible before DMA reads */
+    memcpy(write_ptr, samples, dma_transfer_count * sizeof(uint32_t));
+    convert_to_pwm(write_ptr, dma_transfer_count, config->volume);
     __dmb();
 
     if (!audio_running) {
@@ -286,69 +272,28 @@ void i2s_dma_write(i2s_config_t *config, const int16_t *samples) {
             audio_running = true;
         }
     }
+}
+
+/*==========================================================================
+ * i2s_dma_write — fill a free buffer, blocking until one is available
+ *==========================================================================*/
+void i2s_dma_write(i2s_config_t *config, const int16_t *samples) {
+    uint8_t idx;
+    while (!claim_buffer(&idx))
+        tight_loop_contents();
+    submit_buffer(config, idx, samples);
 }
 
 /*==========================================================================
  * i2s_dma_write_nb — non-blocking variant (safe to call from ISR context)
- *
- * Returns true if data was written, false if no DMA buffer is free.
  *==========================================================================*/
 bool i2s_dma_write_nb(i2s_config_t *config, const int16_t *samples) {
-    uint32_t sample_count = dma_transfer_count;
-    uint8_t buf_index = 0;
-
-    uint32_t irq_state = save_and_disable_interrupts();
-    uint32_t free_mask = dma_buffers_free_mask;
-
-    if (!audio_running) {
-        buf_index = (uint8_t)preroll_count;
-        if (buf_index >= DMA_BUFFER_COUNT ||
-            !(free_mask & (1u << buf_index))) {
-            restore_interrupts(irq_state);
-            return false;
-        }
-        dma_buffers_free_mask &= ~(1u << buf_index);
-    } else {
-        if (!free_mask) {
-            restore_interrupts(irq_state);
-            return false;
-        }
-        buf_index = (free_mask & 1u) ? 0 : 1;
-        dma_buffers_free_mask &= ~(1u << buf_index);
-    }
-    restore_interrupts(irq_state);
-
-    uint32_t *write_ptr = dma_buffers[buf_index];
-    int16_t  *write_ptr16 = (int16_t *)(void *)write_ptr;
-
-    if (config->volume == 0) {
-        memcpy(write_ptr, samples, sample_count * sizeof(uint32_t));
-    } else {
-        for (uint32_t i = 0; i < sample_count * 2; i++)
-            write_ptr16[i] = samples[i] >> config->volume;
-    }
-
-    if (sample_count < dma_transfer_count) {
-        memset(&write_ptr[sample_count], 0,
-               (dma_transfer_count - sample_count) * sizeof(uint32_t));
-    }
-
-    __dmb();
-
-    if (!audio_running) {
-        preroll_count++;
-        if (preroll_count >= PREROLL_BUFFERS) {
-            dma_channel_start(dma_channel_a);
-            audio_running = true;
-        }
-    }
-
+    uint8_t idx;
+    if (!claim_buffer(&idx)) return false;
+    submit_buffer(config, idx, samples);
     return true;
 }
 
-/*==========================================================================
- * i2s_is_buffer_free — check if a DMA buffer can accept data (ISR-safe)
- *==========================================================================*/
 bool i2s_is_buffer_free(void) {
     if (!audio_running)
         return preroll_count < DMA_BUFFER_COUNT;
@@ -361,55 +306,45 @@ bool i2s_is_buffer_free(void) {
 void i2s_volume(i2s_config_t *config, uint8_t volume) {
     if (volume > 16) volume = 16;
     config->volume = volume;
+    cur_volume = volume;
 }
 
 void i2s_increase_volume(i2s_config_t *config) {
     if (config->volume > 0) config->volume--;
+    cur_volume = config->volume;
 }
 
 void i2s_decrease_volume(i2s_config_t *config) {
     if (config->volume < 16) config->volume++;
+    cur_volume = config->volume;
 }
 
 /*==========================================================================
- * DMA IRQ handler — re-arms the completed channel for ping-pong
+ * DMA IRQ handler — refill (callback mode) and re-arm the finished channel
  *==========================================================================*/
-static void audio_dma_irq_handler(void) {
+static void __not_in_flash_func(rearm)(int ch, int idx) {
+    dma_hw->ints0 = (1u << ch);
+    if (fill_callback) {
+        fill_callback(idx, dma_buffers[idx], dma_transfer_count);
+        convert_to_pwm(dma_buffers[idx], dma_transfer_count, cur_volume);
+        __dmb();
+    } else {
+        /* Nothing new queued yet: play silence unless the CPU refills */
+        fill_silence(dma_buffers[idx], dma_transfer_count);
+        dma_buffers_free_mask |= (1u << idx);
+    }
+    dma_channel_set_read_addr(ch, dma_buffers[idx], false);
+    dma_channel_set_trans_count(ch, dma_transfer_count, false);
+}
+
+static void __not_in_flash_func(audio_dma_irq_handler)(void) {
     uint32_t ints = dma_hw->ints0;
-    uint32_t mask = 0;
-    if (dma_channel_a >= 0) mask |= (1u << dma_channel_a);
-    if (dma_channel_b >= 0) mask |= (1u << dma_channel_b);
-    ints &= mask;
-    if (!ints) return;
-
-    if ((dma_channel_a >= 0) && (ints & (1u << dma_channel_a))) {
-        dma_hw->ints0 = (1u << dma_channel_a);
-        if (fill_callback) {
-            fill_callback(0, dma_buffers[0], dma_transfer_count);
-            __dmb();
-        } else {
-            dma_buffers_free_mask |= 1u;
-        }
-        dma_channel_set_read_addr(dma_channel_a, dma_buffers[0], false);
-        dma_channel_set_trans_count(dma_channel_a, dma_transfer_count, false);
-    }
-
-    if ((dma_channel_b >= 0) && (ints & (1u << dma_channel_b))) {
-        dma_hw->ints0 = (1u << dma_channel_b);
-        if (fill_callback) {
-            fill_callback(1, dma_buffers[1], dma_transfer_count);
-            __dmb();
-        } else {
-            dma_buffers_free_mask |= 2u;
-        }
-        dma_channel_set_read_addr(dma_channel_b, dma_buffers[1], false);
-        dma_channel_set_trans_count(dma_channel_b, dma_transfer_count, false);
-    }
+    if (dma_channel_a >= 0 && (ints & (1u << dma_channel_a)))
+        rearm(dma_channel_a, 0);
+    if (dma_channel_b >= 0 && (ints & (1u << dma_channel_b)))
+        rearm(dma_channel_b, 1);
 }
 
-/*==========================================================================
- * i2s_set_fill_callback — register a callback to fill DMA buffers from IRQ
- *==========================================================================*/
 void i2s_set_fill_callback(i2s_fill_cb_t cb) {
     fill_callback = cb;
 }
@@ -420,7 +355,9 @@ void i2s_set_fill_callback(i2s_fill_cb_t cb) {
 void i2s_start(void) {
     if (fill_callback) {
         fill_callback(0, dma_buffers[0], dma_transfer_count);
+        convert_to_pwm(dma_buffers[0], dma_transfer_count, cur_volume);
         fill_callback(1, dma_buffers[1], dma_transfer_count);
+        convert_to_pwm(dma_buffers[1], dma_transfer_count, cur_volume);
         __dmb();
     }
     audio_running = true;

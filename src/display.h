@@ -16,26 +16,34 @@
  * Video modes
  * ====================================================================== */
 
-#define VIDEO_MODE_640x480x16   0   /* Desktop: 640x480, 4bpp, 16 colors  */
+/* The mode names are kept from the HDMI build for app ABI compatibility.
+ * On the PicoCalc the desktop mode is the native 320x320 panel; the
+ * 320x240x256 fullscreen mode is shown centred with black bars. */
+#define VIDEO_MODE_640x480x16   0   /* Desktop: 320x320, 4bpp, 16 colors  */
 #define VIDEO_MODE_320x240x256  1   /* Fullscreen: 320x240, 8bpp, 256 colors */
+#define VIDEO_MODE_DESKTOP      VIDEO_MODE_640x480x16
 
 /* ======================================================================
- * Compile-time constants for the default desktop mode (640x480x16)
+ * Compile-time constants for the default desktop mode (320x320x16)
  * ====================================================================== */
 
-#define DISPLAY_WIDTH  640
-#define DISPLAY_HEIGHT 480
-#define FB_WIDTH       320
-#define FB_HEIGHT      480
-#define FB_STRIDE      320
+#define DISPLAY_WIDTH  320
+#define DISPLAY_HEIGHT 320
+#define FB_WIDTH       160          /* bytes per 4bpp row */
+#define FB_HEIGHT      320
+#define FB_STRIDE      160
 #define NUM_COLORS     16
+
+/* Framebuffer bytes: the larger of 320x320x4bpp (51,200) and
+ * 320x240x8bpp (76,800). */
+#define FB_BYTES       (320 * 240)
 
 /* ======================================================================
  * Runtime state — reflects the currently active video mode
  * ====================================================================== */
 
-extern uint16_t display_width;      /* logical pixel width  (640 or 320) */
-extern uint16_t display_height;     /* logical pixel height (480 or 240) */
+extern uint16_t display_width;      /* logical pixel width  (320)        */
+extern uint16_t display_height;     /* logical pixel height (320 or 240) */
 extern uint16_t display_fb_stride;  /* bytes per framebuffer row         */
 extern uint8_t  display_bpp;        /* bits per pixel (4 or 8)           */
 extern uint8_t  display_video_mode; /* current VIDEO_MODE_*              */
@@ -48,13 +56,13 @@ extern volatile uint8_t display_compositor_idle; /* 1 = compositor in bypass */
 void display_init(void);
 
 /* Request a video mode change — sets the mode flag so the compositor
- * enters its bypass loop, but does NOT reconfigure DVI hardware.
+ * enters its bypass loop, but does NOT reconfigure the display.
  * Call this, wait ~50ms for compositor to yield, then call
  * display_set_video_mode() for the actual switch. */
 void display_request_mode(uint8_t mode);
 
-/* Switch video mode at runtime.  Stops DVI output, reconfigures DispHSTX,
- * clears the framebuffer, and restarts DVI.
+/* Switch video mode at runtime.  Clears the framebuffer and tells the
+ * LCD refresh loop (Core 1) to repaint the whole panel.
  * Returns 0 on success, negative on error. */
 int  display_set_video_mode(uint8_t mode);
 
@@ -73,6 +81,12 @@ uint16_t display_get_scanline(void);
 void display_wait_scanline(int16_t y);
 void display_draw_test_pattern(void);
 
+/* Start the LCD refresh loop on Core 1.  Call once, after display_init(). */
+void display_start_core1(void);
+
+/* Force the next LCD refresh to repaint every row. */
+void display_force_refresh(void);
+
 /* Direct draw-buffer pointer — updated by display_init / display_swap_buffers */
 extern uint8_t *display_draw_buffer_ptr;
 
@@ -80,10 +94,10 @@ extern uint8_t *display_draw_buffer_ptr;
 extern uint8_t *display_show_buffer_ptr;
 
 /* ======================================================================
- * Fast inline pixel set — 4bpp mode only (640x480x16)
+ * Fast inline pixel set — 4bpp mode only (320x320x16)
  *
  * No bounds check — caller must guarantee valid coords.
- * x is in 640-wide screen coords, y in 480-high coords.
+ * x is in 320-wide screen coords, y in 320-high coords.
  * DO NOT use this in 320x240x256 mode; use display_set_pixel_8bpp_fast.
  * ====================================================================== */
 
@@ -112,7 +126,7 @@ static inline void display_set_pixel_8bpp_fast(int x, int y, uint8_t color) {
 
 /* Fast horizontal span fill — no bounds check.
  * x0, y in screen coords; w = pixel count; color = 4-bit palette index.
- * 4bpp (640x480x16) mode only. */
+ * 4bpp (320x320x16) mode only. */
 void display_hline_fast(int x0, int y, int w, uint8_t color);
 
 /* Bounds-checked horizontal span — clips to screen, then calls hline_fast.
@@ -123,7 +137,7 @@ void display_hline_safe(int x0, int y, int w, uint8_t color);
  * x must be even (always true at 8px grid). Writes directly to framebuffer.
  * glyph = pointer to font row data (h bytes, 1 byte/row, bit0=leftmost).
  * fg, bg = 4-bit color indices.
- * 4bpp (640x480x16) mode only. */
+ * 4bpp (320x320x16) mode only. */
 void display_blit_glyph_8wide(int x, int y, const uint8_t *glyph,
                                int h, uint8_t fg, uint8_t bg);
 

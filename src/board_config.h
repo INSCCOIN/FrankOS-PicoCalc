@@ -12,90 +12,85 @@
 #include "hardware/vreg.h"
 
 /*
- * Board Configuration for FRANK OS
+ * Board Configuration for FRANK OS — ClockworkPi PicoCalc (mainboard v2.0)
+ * with a Raspberry Pi Pico 2 W.
  *
- * M2-only build (M1 is no longer supported).
+ * PicoCalc GPIO layout:
+ *   UART0 (USB-C serial): TX=0, RX=1
+ *   Keyboard controller:  I2C1 SDA=6, SCL=7 (STM32 at 0x1F; also battery
+ *                         and backlights)
+ *   LCD (ST7365P 320x320): SPI1 SCK=10, MOSI=11, MISO=12, CS=13, DC=14, RST=15
+ *   SD card:              SPI0 MISO=16, CS=17, SCK=18, MOSI=19
+ *   Speakers:             PWM L=26, R=27 (PWM slice 5, channels A/B)
+ *   CYW43 (Pico 2 W):     23, 24, 25, 29 — not touched by FRANK OS
  *
- * M2 GPIO Layout:
- *   PS/2 Mouse:  CLK=0, DATA=1
- *   PS/2 Kbd:    CLK=2, DATA=3
- *   SD Card:     MISO=4, CSn=5, SCK=6, MOSI=7
- *   PSRAM:       CS=8
- *   I2S Audio:   DATA=9, BCLK=10, LRCLK=11
- *   HDMI (HSTX): CLK-=12, CLK+=13, D0-=14, D0+=15, D1-=16, D1+=17, D2-=18, D2+=19
+ * The mainboard PSRAM (GPIO 2-5, 20, 21) is SPI/PIO-attached and cannot be
+ * memory-mapped, so FRANK OS runs without PSRAM on the PicoCalc.
  */
 
-#define BOARD_M2
+#define BOARD_PICOCALC
 
 //=============================================================================
 // CPU Speed Defaults
 //=============================================================================
 #ifndef CPU_CLOCK_MHZ
-#define CPU_CLOCK_MHZ 504
+#define CPU_CLOCK_MHZ 252
 #endif
 
 #ifndef CPU_VOLTAGE
-#define CPU_VOLTAGE VREG_VOLTAGE_1_65
+#define CPU_VOLTAGE VREG_VOLTAGE_1_20
 #endif
 
 //=============================================================================
-// M2 Layout Configuration
+// Keyboard controller (I2C1)
 //=============================================================================
-#define PS2_PIN_CLK  2
-#define PS2_PIN_DATA 3
-
-#define PS2_MOUSE_CLK  0
-#define PS2_MOUSE_DATA 1
-
-//=============================================================================
-// SD Card (SPI0, GPIO 4-7)
-//=============================================================================
-#define SDCARD_PIN_CLK  6   /* SPI0 SCK */
-#define SDCARD_PIN_CMD  7   /* SPI0 TX / MOSI */
-#define SDCARD_PIN_D0   4   /* SPI0 RX / MISO */
-#define SDCARD_PIN_D3   5   /* SPI0 CSn */
+#define PICOCALC_KBD_I2C      i2c1
+#define PICOCALC_KBD_SDA      6
+#define PICOCALC_KBD_SCL      7
+#define PICOCALC_KBD_ADDR     0x1F
+#define PICOCALC_KBD_HZ       20000
 
 //=============================================================================
-// PSRAM (QSPI CS1 — pin depends on RP2350 package variant)
-//   RP2350A (QFN-60, 30 GPIO): GPIO 8  (M2 board layout)
-//   RP2350B (QFN-80, 48 GPIO): GPIO 47
+// LCD (SPI1)
 //=============================================================================
-#define PSRAM_PIN_RP2350A 8
-#define PSRAM_PIN_RP2350B 47
-
-#if PICO_RP2350
-#include "hardware/structs/sysinfo.h"
-static inline uint get_psram_pin(void) {
-    uint32_t package_sel = *((io_ro_32 *)(SYSINFO_BASE + SYSINFO_PACKAGE_SEL_OFFSET));
-    if (package_sel & 1) {
-        return PSRAM_PIN_RP2350A;
-    } else {
-        return PSRAM_PIN_RP2350B;
-    }
-}
-#endif
+#define PICOCALC_LCD_SPI      spi1
+#define PICOCALC_LCD_SCK      10
+#define PICOCALC_LCD_MOSI     11
+#define PICOCALC_LCD_MISO     12
+#define PICOCALC_LCD_CS       13
+#define PICOCALC_LCD_DC       14
+#define PICOCALC_LCD_RST      15
+#define PICOCALC_LCD_W        320
+#define PICOCALC_LCD_H        320
 
 //=============================================================================
-// Audio — I2S via PIO1 (GPIO 9/10/11, matching M2 board layout)
+// SD Card (SPI0, GPIO 16-19)
 //=============================================================================
-#define I2S_DATA_PIN       9    /* I2S serial data */
-#define I2S_CLOCK_PIN_BASE 10   /* BCLK=10, LRCLK=11 */
+#define SDCARD_PIN_CLK  18  /* SPI0 SCK */
+#define SDCARD_PIN_CMD  19  /* SPI0 TX / MOSI */
+#define SDCARD_PIN_D0   16  /* SPI0 RX / MISO */
+#define SDCARD_PIN_D3   17  /* SPI0 CSn */
 
 //=============================================================================
-// ESP-01 Netcard — PIO UART on GPIO 38/39
-//   Board wiring: GP38 → ESP's RX pin (we transmit here)
-//                 GP39 ← ESP's TX pin (we receive here)
+// Audio — PWM on GPIO 26 (left) / 27 (right)
 //=============================================================================
-#define NETCARD_PIN_TX  38   /* our TX (drives ESP RX) */
-#define NETCARD_PIN_RX  39   /* our RX (samples ESP TX) */
+#define AUDIO_PWM_PIN_L    26
+#define AUDIO_PWM_PIN_R    27
+
+//=============================================================================
+// ESP-01 Netcard — not wired on the PicoCalc.  The values are kept only so
+// that shared code compiles; netcard_init_async() is not called.
+//=============================================================================
+#define NETCARD_PIN_TX  8
+#define NETCARD_PIN_RX  9
 #define NETCARD_BAUD    115200
 
 //=============================================================================
-// DS3231MZ Real-Time Clock — bit-banged I2C
-//   Board wiring: SCL=GP29, SDA=GP28 (defaults; user-configurable)
+// DS3231 Real-Time Clock — not fitted on the PicoCalc.  rtc_init() is not
+// called (GPIO 29 belongs to the CYW43 radio on the Pico 2 W).
 //=============================================================================
-#define RTC_PIN_SCL     29
-#define RTC_PIN_SDA     28
+#define RTC_PIN_SCL     3
+#define RTC_PIN_SDA     2
 #define RTC_I2C_ADDR    0x68   /* DS3231 7-bit address */
 
 #endif // BOARD_CONFIG_H

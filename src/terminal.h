@@ -20,8 +20,8 @@
 #include "timers.h"
 
 /* Terminal console dimensions (8x16 font in 560x320 client area) */
-#define TERM_COLS   70   /* default columns */
-#define TERM_ROWS   20   /* default rows */
+#define TERM_COLS   39   /* default columns (fits the 320px PicoCalc screen) */
+#define TERM_ROWS   15   /* default rows */
 #define TERM_FONT_W  8
 #define TERM_FONT_H  16
 

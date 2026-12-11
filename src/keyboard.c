@@ -7,19 +7,24 @@
  */
 
 /*
- * PS/2 Keyboard Scancode Decoder
+ * Keyboard input — PicoCalc keyboard controller
  *
- * Reads raw PS/2 scancode set 2 bytes from the unified ps2 driver,
- * converts them to HID key codes, and produces key events with ASCII.
+ * The PicoCalc's STM32 keyboard controller reports key codes (ASCII for
+ * printable keys, with Shift already applied) over I2C.  They are converted
+ * to HID key codes and fed to the same event queue and MOS2 bridge that the
+ * PS/2 and USB HID paths used, so the window manager and MOS2 apps see an
+ * ordinary PC keyboard.
  *
- * Ported from ps2kbd_mrmltr (C++) to plain C.
+ * The PS/2 scancode tables are kept for the MOS2 PS/2 path and reference.
  */
 
 #include "keyboard.h"
 #include "terminal.h"
 #include "settings.h"
 #include "lang.h"
-#include "ps2.h"
+#include "pc_kbd.h"
+#include "display.h"
+#include "pico/stdlib.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include <string.h>
@@ -419,7 +424,7 @@ static uint8_t modifiers = 0;          // current modifier mask
 static bool    sc_extended = false;     // saw 0xE0 prefix
 static bool    sc_release  = false;     // saw 0xF0 break code
 
-static void process_scancode(uint8_t byte) {
+static void __attribute__((unused)) process_scancode(uint8_t byte) {
     switch (byte) {
         case 0xAA: // BAT OK / self-test passed — ignore
         case 0xFC: // self-test failed — ignore
@@ -478,20 +483,267 @@ static void process_scancode(uint8_t byte) {
 // Public API
 //=============================================================================
 
-static void mos2_feed_scancode(uint8_t byte); /* defined below */
-#ifdef USB_HID_ENABLED
 void usbhid_feed_mos2(uint8_t hid_keycode, int down); /* defined below */
-#endif
+
+/*==========================================================================
+ * PicoCalc keyboard → HID translation
+ *=========================================================================*/
+
+/* Map a controller key code to a HID usage.  *shift is set when the
+ * character needs Shift on a US layout (so '!' becomes Shift+1). */
+static uint8_t pck_to_hid(uint8_t c, bool *shift) {
+    *shift = false;
+    if (c >= 'a' && c <= 'z') return (uint8_t)(0x04 + (c - 'a'));
+    if (c >= 'A' && c <= 'Z') { *shift = true; return (uint8_t)(0x04 + (c - 'A')); }
+    if (c >= '1' && c <= '9') return (uint8_t)(0x1E + (c - '1'));
+    if (c >= PCK_F1 && c <= PCK_F10) return (uint8_t)(0x3A + (c - PCK_F1));
+    switch (c) {
+        case '0': return 0x27;
+        case '!': *shift = true; return 0x1E;
+        case '@': *shift = true; return 0x1F;
+        case '#': *shift = true; return 0x20;
+        case '$': *shift = true; return 0x21;
+        case '%': *shift = true; return 0x22;
+        case '^': *shift = true; return 0x23;
+        case '&': *shift = true; return 0x24;
+        case '*': *shift = true; return 0x25;
+        case '(': *shift = true; return 0x26;
+        case ')': *shift = true; return 0x27;
+        case ' ':  return 0x2C;
+        case '-':  return 0x2D;
+        case '_':  *shift = true; return 0x2D;
+        case '=':  return 0x2E;
+        case '+':  *shift = true; return 0x2E;
+        case '[':  return 0x2F;
+        case '{':  *shift = true; return 0x2F;
+        case ']':  return 0x30;
+        case '}':  *shift = true; return 0x30;
+        case '\\': return 0x31;
+        case '|':  *shift = true; return 0x31;
+        case ';':  return 0x33;
+        case ':':  *shift = true; return 0x33;
+        case '\'': return 0x34;
+        case '"':  *shift = true; return 0x34;
+        case '`':  return 0x35;
+        case '~':  *shift = true; return 0x35;
+        case ',':  return 0x36;
+        case '<':  *shift = true; return 0x36;
+        case '.':  return 0x37;
+        case '>':  *shift = true; return 0x37;
+        case '/':  return 0x38;
+        case '?':  *shift = true; return 0x38;
+        case PCK_ENTER: case '\r': return HID_KEY_ENTER;
+        case PCK_BACKSPACE: return HID_KEY_BACKSPACE;
+        case PCK_TAB:    return HID_KEY_TAB;
+        case PCK_ESC:    return HID_KEY_ESCAPE;
+        case PCK_LEFT:   return HID_KEY_ARROW_LEFT;
+        case PCK_RIGHT:  return HID_KEY_ARROW_RIGHT;
+        case PCK_UP:     return HID_KEY_ARROW_UP;
+        case PCK_DOWN:   return HID_KEY_ARROW_DOWN;
+        case PCK_INSERT: return HID_KEY_INSERT;
+        case PCK_HOME:   return HID_KEY_HOME;
+        case PCK_DEL:    return HID_KEY_DELETE;
+        case PCK_END:    return HID_KEY_END;
+        case PCK_PGUP:   return HID_KEY_PAGE_UP;
+        case PCK_PGDN:   return HID_KEY_PAGE_DOWN;
+        case PCK_CTRL:   return HID_KEY_CONTROL_LEFT;
+        case PCK_ALT:    return HID_KEY_ALT_LEFT;
+        case PCK_LSHIFT: return HID_KEY_SHIFT_LEFT;
+        case PCK_RSHIFT: return HID_KEY_SHIFT_RIGHT;
+        case PCK_BREAK:  return HID_KEY_GUI_LEFT;   /* Brk acts as the Win key */
+        default:         return HID_KEY_NONE;
+    }
+}
+
+/* Emit one HID key transition to the WM queue and the MOS2 bridge.
+ * need_shift / plain describe whether this key's character needs Shift;
+ * the event's Shift bit is forced to match so the ASCII comes out right. */
+static void pc_emit(uint8_t hid, bool pressed, bool is_char, bool need_shift) {
+    uint8_t mod_bit = hid_to_mod_bit(hid);
+    if (mod_bit) {
+        if (pressed) modifiers |= mod_bit;
+        else         modifiers &= ~mod_bit;
+        enqueue_event(hid, pressed, modifiers);
+        usbhid_feed_mos2(hid, pressed);
+        return;
+    }
+
+    uint8_t mods = modifiers;
+    bool phys_shift = (modifiers & KBD_MOD_SHIFT) != 0;
+    if (is_char) {
+        mods &= (uint8_t)~KBD_MOD_SHIFT;
+        if (need_shift) mods |= KBD_MOD_LSHIFT;
+    }
+    enqueue_event(hid, pressed, mods);
+
+    /* MOS2 decodes characters from its own Shift state: correct it around
+     * the key press when the controller's character disagrees with it. */
+    if (pressed && is_char && need_shift != phys_shift) {
+        usbhid_feed_mos2(0xE1, need_shift);
+        usbhid_feed_mos2(hid, 1);
+        usbhid_feed_mos2(0xE1, !need_shift);
+    } else {
+        usbhid_feed_mos2(hid, pressed);
+    }
+}
+
+/* ---- Software key repeat (the controller reports a held key once) ---- */
+#define REPEAT_DELAY_MS 450
+#define REPEAT_RATE_MS  40
+
+static uint8_t  rep_code;        /* controller code being held, 0 = none */
+static uint8_t  rep_hid;
+static bool     rep_is_char, rep_shift;
+static uint32_t rep_next_ms;
+
+/* ---- Pointer mode: arrow keys drive the mouse cursor ----
+ * F10 toggles it (Esc also leaves).  Enter or Space is the left button,
+ * Backspace the right button.  Held arrows accelerate. */
+static bool     ptr_mode;
+static uint8_t  ptr_dirs;        /* bit0 L, bit1 R, bit2 U, bit3 D */
+static uint8_t  ptr_buttons;
+static uint32_t ptr_held_since;
+static int16_t  ptr_acc_dx, ptr_acc_dy;
+static bool     ptr_dirty;
+
+bool keyboard_pointer_mode(void) { return ptr_mode; }
+
+static void ptr_set_dir(uint8_t bit, bool down, uint32_t now) {
+    if (down) {
+        if (!ptr_dirs) ptr_held_since = now;
+        ptr_dirs |= bit;
+    } else {
+        ptr_dirs &= (uint8_t)~bit;
+    }
+}
+
+/* Returns true if the key was consumed by pointer mode. */
+static bool ptr_handle_key(uint8_t code, bool pressed, uint32_t now) {
+    if (code == PCK_F10) {
+        if (pressed) {
+            ptr_mode = !ptr_mode;
+            ptr_dirs = 0;
+            ptr_buttons = 0;
+            ptr_dirty = true;   /* report the button release / show cursor */
+        }
+        return true;
+    }
+    if (!ptr_mode) return false;
+
+    switch (code) {
+        case PCK_LEFT:  ptr_set_dir(1, pressed, now); return true;
+        case PCK_RIGHT: ptr_set_dir(2, pressed, now); return true;
+        case PCK_UP:    ptr_set_dir(4, pressed, now); return true;
+        case PCK_DOWN:  ptr_set_dir(8, pressed, now); return true;
+        case PCK_ENTER: case '\r': case ' ':
+            if (pressed) ptr_buttons |= 0x01; else ptr_buttons &= (uint8_t)~0x01;
+            ptr_dirty = true;
+            return true;
+        case PCK_BACKSPACE:
+            if (pressed) ptr_buttons |= 0x02; else ptr_buttons &= (uint8_t)~0x02;
+            ptr_dirty = true;
+            return true;
+        case PCK_ESC:
+            if (pressed) {
+                ptr_mode = false;
+                ptr_dirs = 0;
+                ptr_buttons = 0;
+                ptr_dirty = true;
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void ptr_step(uint32_t now) {
+    if (!ptr_dirs) return;
+    uint32_t held = now - ptr_held_since;
+    int speed = 1 + (int)(held / 150);   /* px per poll (~8 ms) */
+    if (speed > 8) speed = 8;
+    if (ptr_dirs & 1) ptr_acc_dx -= speed;
+    if (ptr_dirs & 2) ptr_acc_dx += speed;
+    if (ptr_dirs & 4) ptr_acc_dy += speed;   /* PS/2 convention: +y is up */
+    if (ptr_dirs & 8) ptr_acc_dy -= speed;
+    ptr_dirty = true;
+}
+
+bool keyboard_pointer_get_state(int16_t *dx, int16_t *dy, int8_t *wheel,
+                                uint8_t *buttons) {
+    *wheel = 0;
+    *buttons = ptr_buttons;
+    if (!ptr_dirty) {
+        *dx = 0; *dy = 0;
+        return false;
+    }
+    *dx = ptr_acc_dx;
+    *dy = ptr_acc_dy;
+    ptr_acc_dx = ptr_acc_dy = 0;
+    ptr_dirty = false;
+    return true;
+}
+
+static void pc_handle(uint8_t code, uint8_t state, uint32_t now) {
+    if (state == PCK_ST_HOLD || state == PCK_ST_IDLE) return;
+    bool pressed = (state == PCK_ST_PRESSED);
+
+    /* Pointer mode is unavailable while a fullscreen app owns the screen */
+    if (display_video_mode != VIDEO_MODE_320x240x256 &&
+        ptr_handle_key(code, pressed, now))
+        return;
+
+    if (code == PCK_CAPS || code == PCK_SYM) return;  /* handled by controller */
+
+    bool need_shift;
+    uint8_t hid = pck_to_hid(code, &need_shift);
+    if (hid == HID_KEY_NONE) return;
+    bool is_char = (code >= 0x20 && code < 0x7F);
+
+    /* Ctrl+Esc opens the Start menu, as on Windows */
+    if (code == PCK_ESC && (modifiers & KBD_MOD_CTRL)) {
+        if (pressed) {
+            pc_emit(HID_KEY_GUI_LEFT, true, false, false);
+            pc_emit(HID_KEY_GUI_LEFT, false, false, false);
+        }
+        return;
+    }
+
+    pc_emit(hid, pressed, is_char, need_shift);
+
+    if (hid_to_mod_bit(hid)) return;
+    if (pressed) {
+        rep_code = code;
+        rep_hid = hid;
+        rep_is_char = is_char;
+        rep_shift = need_shift;
+        rep_next_ms = now + REPEAT_DELAY_MS;
+    } else if (rep_hid == hid) {
+        rep_code = 0;
+    }
+    if (hid == HID_KEY_GUI_LEFT) rep_code = 0;
+}
+
+static bool pc_kbd_ready;
 
 void keyboard_poll(void) {
-    int byte;
-    int limit = 32; // don't spin forever
-    while (limit-- > 0 && (byte = ps2_kbd_get_byte()) >= 0) {
-        /* Feed to MOS2 scancode handler (PS/2 set 2 → XT conversion) */
-        mos2_feed_scancode((uint8_t)byte);
-        /* Feed to FRANK OS windowing system (PS/2 set 2 → HID) */
-        process_scancode((uint8_t)byte);
+    if (!pc_kbd_ready) pc_kbd_ready = pc_kbd_init();
+    if (!pc_kbd_ready) return;
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    uint8_t code, state;
+    int limit = 16; // don't spin forever
+    while (limit-- > 0 && pc_kbd_read(&code, &state))
+        pc_handle(code, state, now);
+
+    if (rep_code && (int32_t)(now - rep_next_ms) >= 0) {
+        rep_next_ms = now + REPEAT_RATE_MS;
+        pc_emit(rep_hid, true, rep_is_char, rep_shift);
     }
+
+    if (ptr_mode) ptr_step(now);
+    else ptr_dirs = 0;
+
+    pc_kbd_service();
 
 #ifdef USB_HID_ENABLED
     uint8_t hid_keycode;
@@ -949,7 +1201,7 @@ static uint8_t ps2_ext_to_xt(uint8_t code) {
 static bool xt_extended = false;
 static bool xt_release  = false;
 
-static void mos2_feed_scancode(uint8_t byte) {
+static void __attribute__((unused)) mos2_feed_scancode(uint8_t byte) {
     /* Skip protocol bytes */
     if (byte == 0xAA || byte == 0xFC || byte == 0xFE ||
         byte == 0xFA || byte == 0xEE)
@@ -981,9 +1233,8 @@ static void mos2_feed_scancode(uint8_t byte) {
     default_mos2_handler(xt_code);
 }
 
-#ifdef USB_HID_ENABLED
 /*==========================================================================
- * USB HID → MOS2 bridge
+ * HID → MOS2 bridge (PicoCalc keyboard and USB HID)
  *
  * HID keycodes → XT scancodes → default_mos2_handler().
  * This is the reverse of what the PS/2 path does (PS/2 → XT → MOS2).
@@ -1130,4 +1381,3 @@ void usbhid_feed_mos2(uint8_t hid_keycode, int down) {
     if (xt_code)
         default_mos2_handler(xt_code);
 }
-#endif

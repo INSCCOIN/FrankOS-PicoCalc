@@ -56,7 +56,7 @@ typedef struct {
     uint32_t magicEnd;
 } UF2_Block_t;
 
-uint32_t flash_size = 16 * 1024 * 1024;  /* FRANK M2: 16MB flash */
+uint32_t flash_size = 4 * 1024 * 1024;   /* PicoCalc Pico 2 W: 4MB flash */
 
 static void __in_hfa() debug_sections(sect_entry_t* sect_entries) {
     if (sect_entries) {
@@ -138,14 +138,14 @@ void __not_in_flash_func(flash_block)(uint8_t* buffer, size_t flash_target_offse
     if (e) { // the block is already eq.s to flash state
         return;
     }
-    gpio_put(PICO_DEFAULT_LED_PIN, true);
+    (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
     multicore_lockout_start_blocking();
     const uint32_t ints = save_and_disable_interrupts();
     flash_range_erase(flash_target_offset, FLASH_SECTOR_SIZE);
     flash_range_program(flash_target_offset, buffer, FLASH_SECTOR_SIZE);
     restore_interrupts(ints);
     multicore_lockout_end_blocking();
-    gpio_put(PICO_DEFAULT_LED_PIN, false);
+    (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
 }
 
 void __in_hfa() link_firmware(FIL* pf, const char* pathname) {
@@ -155,8 +155,8 @@ void __in_hfa() link_firmware(FIL* pf, const char* pathname) {
 }
 
 /* Over-mode flash constants */
-#define ZERO_BLOCK_OFFSET   ((16ul << 20) - (1ul << 20) - (4ul << 10))  /* 0xEFF000 */
-#define ZERO_BLOCK_ADDRESS  (XIP_BASE + ZERO_BLOCK_OFFSET)              /* 0x10EFF000 */
+#define ZERO_BLOCK_OFFSET   ((4ul << 20) - (1ul << 20) - (4ul << 10))   /* 0x2FF000 (4MB flash) */
+#define ZERO_BLOCK_ADDRESS  (XIP_BASE + ZERO_BLOCK_OFFSET)              /* 0x102FF000 */
 #define FLASH_MAGIC_OVER    0x3836d91au
 #define SRAM_MAGIC_BOOT     0x383da910u
 
@@ -202,14 +202,14 @@ bool __not_in_flash_func(load_firmware_sram)(char* pathname) {
             ((uint32_t *)zb_buf)[1023] = FLASH_MAGIC_OVER;
             /* Flash ZERO_BLOCK */
             fgoutf(get_stdout(), "Saving sector 0 to ZERO_BLOCK\n");
-            gpio_put(PICO_DEFAULT_LED_PIN, true);
+            (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
             multicore_lockout_start_blocking();
             uint32_t ints = save_and_disable_interrupts();
             flash_range_erase(ZERO_BLOCK_OFFSET, FLASH_SECTOR_SIZE);
             flash_range_program(ZERO_BLOCK_OFFSET, zb_buf, FLASH_SECTOR_SIZE);
             restore_interrupts(ints);
             multicore_lockout_end_blocking();
-            gpio_put(PICO_DEFAULT_LED_PIN, false);
+            (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
             vPortFree(zb_buf);
 
             /* Patch word[1] (Reset vector) to FRANK OS's own Reset handler.

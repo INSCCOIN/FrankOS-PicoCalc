@@ -2525,8 +2525,8 @@ hwnd_t filemanager_create(const char *initial_path) {
     fm->last_click_index = -1;
     fm->toolbar_hover = -1;
     fm->tooltip_btn = -1;
-    fm->col_name_w = 200;
-    fm->col_size_w = 80;
+    fm->col_name_w = 170;
+    fm->col_size_w = 64;
     fm->sort_column = 0;   /* sort by name */
     fm->sort_ascending = 1;
     fm->col_resize_active = -1;
@@ -2536,7 +2536,7 @@ hwnd_t filemanager_create(const char *initial_path) {
 
     /* Create window */
     fm->hwnd = wm_create_window(
-        30, 20, 500, 380,
+        0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT,   /* clamped to the work area */
         fm->path,
         WSTYLE_DEFAULT | WF_MENUBAR,
         fm_event, fm_paint);

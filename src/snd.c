@@ -154,7 +154,7 @@ static void __not_in_flash_func(snd_fill_dma)(int buf_index,
 }
 
 /*==========================================================================
- * snd_init — start I2S at 44100 Hz, DMA plays silence until channels open
+ * snd_init — start PWM audio at 44100 Hz, DMA plays silence until channels open
  *==========================================================================*/
 void snd_init(void) {
     memset(channels, 0, sizeof(channels));
@@ -162,9 +162,7 @@ void snd_init(void) {
     memset(&snd_i2s_config, 0, sizeof(snd_i2s_config));
     snd_i2s_config.sample_freq    = SND_SYSTEM_RATE;
     snd_i2s_config.channel_count  = 2;
-    snd_i2s_config.data_pin       = I2S_DATA_PIN;
-    snd_i2s_config.clock_pin_base = I2S_CLOCK_PIN_BASE;
-    snd_i2s_config.pio            = pio1;
+    /* PicoCalc: PWM on GPIO 26/27 (board_config.h); pin/PIO fields unused */
     snd_i2s_config.dma_trans_count = SND_DMA_FRAMES;
     snd_i2s_config.volume         = 0;
 

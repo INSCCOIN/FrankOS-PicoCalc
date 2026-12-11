@@ -51,7 +51,7 @@ static int     sm_ctx_app_idx = -1;
 static int16_t sm_ctx_x, sm_ctx_y, sm_ctx_w, sm_ctx_h;
 #define SM_CTX_ITEM_H  20   /* height of one popup item */
 
-#define SM_ITEM_HEIGHT  24
+#define SM_ITEM_HEIGHT  16   /* 18 rows fit above the taskbar on 320px */
 #define SM_SEPARATOR_H   8
 #define SM_PAD_LEFT     28   /* room for icon column */
 #define SM_MENU_WIDTH  160
@@ -808,7 +808,7 @@ void startmenu_draw(void) {
                 icon = fn_icon16_terminal_get();
                 label = L(STR_TERMINAL);
             }
-            gfx_draw_icon_16(sub_x + 4, sy + 4, icon);
+            gfx_draw_icon_16(sub_x + 4, sy + (SM_ITEM_HEIGHT - 16) / 2, icon);
             gfx_text_ui(sub_x + 24, sy + (SM_ITEM_HEIGHT - FONT_UI_HEIGHT) / 2,
                         label, fg, bg);
             sy += SM_ITEM_HEIGHT;
@@ -856,7 +856,7 @@ void startmenu_draw(void) {
             uint8_t bg = hovered ? COLOR_BLUE : THEME_BUTTON_FACE;
             uint8_t fg = hovered ? COLOR_WHITE : COLOR_BLACK;
             gfx_fill_rect(set_x + 2, sy, set_w - 4, SM_ITEM_HEIGHT, bg);
-            gfx_draw_icon_16(set_x + 4, sy + 4, cp_get_icon16());
+            gfx_draw_icon_16(set_x + 4, sy + (SM_ITEM_HEIGHT - 16) / 2, cp_get_icon16());
             gfx_text_ui(set_x + 24, sy + (SM_ITEM_HEIGHT - FONT_UI_HEIGHT) / 2,
                         L(STR_CONTROL_PANEL), fg, bg);
         }
@@ -868,7 +868,7 @@ void startmenu_draw(void) {
             uint8_t bg = hovered ? COLOR_BLUE : THEME_BUTTON_FACE;
             uint8_t fg = hovered ? COLOR_WHITE : COLOR_BLACK;
             gfx_fill_rect(set_x + 2, sy, set_w - 4, SM_ITEM_HEIGHT, bg);
-            gfx_draw_icon_16(set_x + 4, sy + 4, net_icon16_connect_get());
+            gfx_draw_icon_16(set_x + 4, sy + (SM_ITEM_HEIGHT - 16) / 2, net_icon16_connect_get());
             gfx_text_ui(set_x + 24, sy + (SM_ITEM_HEIGHT - FONT_UI_HEIGHT) / 2,
                         L(STR_NETWORK), fg, bg);
         }
@@ -880,7 +880,7 @@ void startmenu_draw(void) {
             uint8_t bg = hovered ? COLOR_BLUE : THEME_BUTTON_FACE;
             uint8_t fg = hovered ? COLOR_WHITE : COLOR_BLACK;
             gfx_fill_rect(set_x + 2, sy, set_w - 4, SM_ITEM_HEIGHT, bg);
-            gfx_draw_icon_16(set_x + 4, sy + 4, clock_icon16_get());
+            gfx_draw_icon_16(set_x + 4, sy + (SM_ITEM_HEIGHT - 16) / 2, clock_icon16_get());
             gfx_text_ui(set_x + 24, sy + (SM_ITEM_HEIGHT - FONT_UI_HEIGHT) / 2,
                         L(STR_CLOCK), fg, bg);
         }

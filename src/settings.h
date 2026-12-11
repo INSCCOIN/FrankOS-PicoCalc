@@ -28,7 +28,9 @@ typedef struct {
     uint8_t  input_toggle;    /* 0=Alt+Shift, 1=Ctrl+Shift, 2=Alt+Space */
     uint8_t  rtc_scl_pin;      /* DS3231 I2C SCL GPIO (0 = board default) */
     uint8_t  rtc_sda_pin;      /* DS3231 I2C SDA GPIO (0 = board default) */
-    uint8_t  reserved[13];     /* pad to 32 bytes */
+    uint8_t  lcd_backlight;    /* PicoCalc LCD backlight 1-255 (0 = default 255) */
+    uint8_t  kbd_backlight;    /* PicoCalc keyboard backlight 0-255 */
+    uint8_t  reserved[11];     /* pad to 32 bytes */
 } settings_t;
 
 /* Read from /fos/settings.dat (safe if no SD card) */

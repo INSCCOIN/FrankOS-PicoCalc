@@ -6,10 +6,26 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+/*
+ * Display layer — PicoCalc 320x320 SPI LCD.
+ *
+ * The rest of FRANK OS draws into a paletted framebuffer in SRAM exactly as
+ * it did with HDMI.  Core 1 runs a refresh loop that walks the framebuffer,
+ * skips rows whose contents have not changed since they were last sent,
+ * converts the rest to RGB565 through the active palette and streams them
+ * to the panel over SPI1.
+ *
+ *   Desktop mode     320x320, 4bpp (two pixels per byte, high nibble left)
+ *   Fullscreen mode  320x240, 8bpp, shown on rows 40..279 with black bars
+ */
+
 #include "display.h"
-#include "disphstx.h"
+#include "lcd.h"
 #include "FreeRTOS.h"
 #include "portable.h"
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "hardware/sync.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -33,21 +49,14 @@ static const uint32_t default_palette_rgb888[16] = {
     0xFFFFFF, // 15 White
 };
 
-// CGA palette in RGB565 format for DispHSTX (16-color mode)
-static u16 cga_palette_rgb565[16];
+// 16-color palette in RGB565 (desktop mode)
+static uint16_t cga_palette_rgb565[16];
 
-// 256-color palette in RGB565 format for DispHSTX (320x240x256 mode)
-static u16 palette_256_rgb565[256];
+// 256-color palette in RGB565 (320x240x256 mode)
+static uint16_t palette_256_rgb565[256];
 
-// Framebuffer — large enough for the biggest mode:
-// 640x480x4bpp = 153,600 bytes; 320x240x8bpp = 76,800 bytes
 #include <stdalign.h>
-static alignas(4) uint8_t framebuffer_a[FB_STRIDE * FB_HEIGHT];
-
-/* Pre-initialized vmode descriptor for 320x240x256 hot-swap.
- * Heap-allocated (4.7KB) at display_init time so we can swap
- * pDispHstxVMode without stopping/restarting DVI. */
-static sDispHstxVModeState *vmode_320x240 = NULL;
+static alignas(4) uint8_t framebuffer_a[FB_BYTES];
 
 static uint8_t *draw_buffer = framebuffer_a;
 uint8_t *display_show_buffer_ptr = framebuffer_a;
@@ -63,12 +72,26 @@ uint8_t  display_bpp        = 4;
 uint8_t  display_video_mode = VIDEO_MODE_640x480x16;
 volatile uint8_t display_compositor_idle = 0;
 
+/* ======================================================================
+ * Core 1 refresh state
+ * ====================================================================== */
+
+#define PANEL_W        320
+#define PANEL_H        320
+#define FS_TOP         ((PANEL_H - 240) / 2)   /* first panel row of 320x240 */
+
+static volatile uint32_t force_full = 1;   /* repaint every row next pass */
+static volatile uint32_t frame_count = 0;  /* completed refresh passes    */
+static volatile uint16_t current_row = 0;  /* panel row being sent        */
+static uint32_t row_sig[PANEL_H];          /* last-sent signature per row */
+static uint16_t line_buf[PANEL_W];
+
 // Convert RGB888 to RGB565
-static inline u16 rgb888_to_rgb565(uint32_t rgb888) {
+static inline uint16_t rgb888_to_rgb565(uint32_t rgb888) {
     uint8_t r = (rgb888 >> 16) & 0xFF;
     uint8_t g = (rgb888 >> 8) & 0xFF;
     uint8_t b = rgb888 & 0xFF;
-    return (u16)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
+    return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
 }
 
 /* Initialize the default 256-color VGA palette.
@@ -97,70 +120,97 @@ static void init_default_256_palette(void) {
     }
 }
 
-/* ======================================================================
- * Internal: configure and start a video mode via DispHSTX
- * ====================================================================== */
-
-static void start_mode_640x480x16(void) {
-    sDispHstxVModeState *vmode = &DispHstxVMode;
-    DispHstxVModeInitTime(vmode, &DispHstxVModeTimeList[vmodetime_640x480_fast]);
-
-    DispHstxVModeAddStrip(vmode, -1);
-
-    int err = DispHstxVModeAddSlot(vmode,
-        1,                          // hdbl: 1 = full resolution
-        1,                          // vdbl: 1 = no vertical doubling
-        -1,                         // w: -1 = full width (640 pixels)
-        DISPHSTX_FORMAT_4_PAL,     // 4-bit paletted
-        display_show_buffer_ptr,    // our framebuffer
-        -1,                         // pitch: -1 = auto (320 bytes)
-        cga_palette_rgb565,         // CGA palette
-        NULL,                       // palvga: not used (DVI only)
-        NULL,                       // font: not used
-        -1,                         // fonth: auto
-        0,                          // gap_col: no separator
-        0);                         // gap_len: no separator
-
-    if (err != DISPHSTX_ERR_OK) {
-        printf("DispHSTX 640x480 slot error: %d\n", err);
+/* Cheap per-row signature (FNV-1a over 32-bit words).  A row is only sent
+ * to the panel when its signature changes. */
+static inline uint32_t __not_in_flash_func(row_signature)(const uint8_t *src, int bytes) {
+    const uint32_t *w = (const uint32_t *)src;
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < bytes / 4; i++) {
+        h ^= w[i];
+        h *= 16777619u;
     }
-
-#if DISPHSTX_USE_DVI
-    DispHstxSelDispMode(DISPHSTX_DISPMODE_DVI, vmode);
-#else
-    DispHstxSelDispMode(DISPHSTX_DISPMODE_VGA, vmode);
-#endif
+    return h;
 }
 
-static void start_mode_320x240x256(void) {
-    sDispHstxVModeState *vmode = &DispHstxVMode;
-    DispHstxVModeInitTime(vmode, &DispHstxVModeTimeList[vmodetime_640x480_fast]);
-
-    DispHstxVModeAddStrip(vmode, -1);
-
-    int err = DispHstxVModeAddSlot(vmode,
-        2,                          // hdbl: 2 = double pixels (640/2 = 320)
-        2,                          // vdbl: 2 = double lines  (480/2 = 240)
-        -1,                         // w: -1 = full width (320 logical pixels)
-        DISPHSTX_FORMAT_8_PAL,     // 8-bit paletted
-        display_show_buffer_ptr,    // same framebuffer
-        -1,                         // pitch: -1 = auto (320 bytes)
-        palette_256_rgb565,         // 256-color palette
-        NULL,                       // palvga: not used
-        NULL,                       // font: not used
-        -1,                         // fonth: auto
-        0,                          // gap_col: no separator
-        0);                         // gap_len: no separator
-
-    if (err != DISPHSTX_ERR_OK) {
-        printf("DispHSTX 320x240 slot error: %d\n", err);
+static void __not_in_flash_func(convert_row_4bpp)(const uint8_t *src, uint16_t *dst) {
+    const uint16_t *pal = cga_palette_rgb565;
+    for (int i = 0; i < PANEL_W / 2; i++) {
+        uint8_t b = src[i];
+        dst[2 * i]     = pal[b >> 4];
+        dst[2 * i + 1] = pal[b & 0x0F];
     }
+}
 
-#if DISPHSTX_USE_DVI
-    DispHstxSelDispMode(DISPHSTX_DISPMODE_DVI, vmode);
-#else
-    DispHstxSelDispMode(DISPHSTX_DISPMODE_VGA, vmode);
-#endif
+static void __not_in_flash_func(convert_row_8bpp)(const uint8_t *src, uint16_t *dst) {
+    const uint16_t *pal = palette_256_rgb565;
+    for (int i = 0; i < PANEL_W; i++)
+        dst[i] = pal[src[i]];
+}
+
+/* One refresh pass over the whole panel.  Consecutive changed rows are
+ * sent in a single window to keep the command overhead low. */
+static void __not_in_flash_func(refresh_pass)(void) {
+    bool full = force_full != 0;
+    if (full) force_full = 0;
+
+    uint8_t bpp = display_bpp;
+    int run_open = 0;
+
+    for (int y = 0; y < PANEL_H; y++) {
+        current_row = (uint16_t)y;
+        const uint8_t *src = NULL;
+        int bytes = 0;
+        uint32_t sig;
+
+        if (bpp == 8) {
+            int sy = y - FS_TOP;
+            if (sy >= 0 && sy < 240) {
+                src = &framebuffer_a[sy * 320];
+                bytes = 320;
+                sig = row_signature(src, bytes) ^ 0x8B8B8B8Bu;
+            } else {
+                sig = 0x00B1AC00u;   /* black bar */
+            }
+        } else {
+            src = &framebuffer_a[y * FB_STRIDE];
+            bytes = FB_STRIDE;
+            sig = row_signature(src, bytes);
+        }
+
+        if (!full && sig == row_sig[y]) {
+            if (run_open) { lcd_end(); run_open = 0; }
+            continue;
+        }
+        row_sig[y] = sig;
+
+        if (bpp == 8) {
+            if (src) convert_row_8bpp(src, line_buf);
+            else     memset(line_buf, 0, sizeof(line_buf));
+        } else {
+            convert_row_4bpp(src, line_buf);
+        }
+
+        if (!run_open) {
+            lcd_window(0, y, PANEL_W, PANEL_H - y);
+            run_open = 1;
+        }
+        lcd_write_pixels(line_buf, PANEL_W);
+    }
+    if (run_open) lcd_end();
+    current_row = PANEL_H;
+    frame_count++;
+}
+
+static void __not_in_flash_func(core1_main)(void) {
+    /* Let flash_block() pause this core during flash erase/program */
+    multicore_lockout_victim_init();
+    for (;;) {
+        uint32_t start = time_us_32();
+        refresh_pass();
+        /* Cap at ~60 passes/s so idle frames do not hog the XIP/SRAM bus */
+        uint32_t spent = time_us_32() - start;
+        if (spent < 16000) busy_wait_us_32(16000 - spent);
+    }
 }
 
 /* ======================================================================
@@ -171,80 +221,34 @@ void display_init(void) {
     memset(framebuffer_a, 0, sizeof(framebuffer_a));
     display_draw_buffer_ptr = draw_buffer;
 
-    // Convert CGA palette to RGB565
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 16; i++)
         cga_palette_rgb565[i] = rgb888_to_rgb565(default_palette_rgb888[i]);
-    }
-
-    // Initialize default 256-color palette
     init_default_256_palette();
 
-    // Set runtime state for default mode
     display_width      = DISPLAY_WIDTH;
     display_height     = DISPLAY_HEIGHT;
     display_fb_stride  = FB_STRIDE;
     display_bpp        = 4;
     display_video_mode = VIDEO_MODE_640x480x16;
 
-    start_mode_640x480x16();
+    lcd_init();
+    lcd_fill(0, 0, PANEL_W, PANEL_H, 0x0000);
+    force_full = 1;
+}
 
-    /* Pre-initialize the 320x240x256 vmode descriptor so that
-     * display_set_video_mode can hot-swap without DVI restart. */
-    {
-        vmode_320x240 = (sDispHstxVModeState *)pvPortCalloc(1, sizeof(sDispHstxVModeState));
-        if (vmode_320x240) {
-            sDispHstxVModeState *vm = vmode_320x240;
-            DispHstxVModeInitTime(vm, &DispHstxVModeTimeList[vmodetime_640x480_fast]);
-            DispHstxVModeAddStrip(vm, -1);
-            DispHstxVModeAddSlot(vm, 2, 2, -1,
-                DISPHSTX_FORMAT_8_PAL,
-                display_show_buffer_ptr,
-                -1,
-                palette_256_rgb565,
-                NULL, NULL, -1, 0, 0);
-#if DISPHSTX_USE_DVI
-            DispHstxDviPrepare(vm);
-#else
-            DispHstxVgaPrepare(vm);
-#endif
-        }
-    }
+void display_start_core1(void) {
+    multicore_reset_core1();
+    multicore_launch_core1(core1_main);
+}
+
+void display_force_refresh(void) {
+    force_full = 1;
 }
 
 /* Set the video_mode flag without actually switching hardware.
  * Used to make the compositor enter bypass BEFORE the real switch. */
 void display_request_mode(uint8_t mode) {
     display_video_mode = mode;
-}
-
-/* Reconfigure the ACTIVE vmode descriptor in-place during vblank.
- * DVI keeps running — no DispHstxAllTerm, no restart, HDMI link stays up. */
-static void reconfigure_vmode_inplace(int hdbl, int vdbl, int format,
-                                       const u16 *pal) {
-    sDispHstxVModeState *v = &DispHstxVMode;
-
-    /* Clear framebuffer first (while old mode still displays) */
-    memset(framebuffer_a, 0, sizeof(framebuffer_a));
-    display_draw_buffer_ptr = draw_buffer;
-    display_show_buffer_ptr = framebuffer_a;
-
-    /* Wait for vblank start, then quickly reconfigure with IRQs disabled
-     * so the DVI ISR doesn't read a half-updated descriptor. */
-    DispHstxWaitVSync();
-    uint32_t saved = save_and_disable_interrupts();
-
-    DispHstxVModeInitTime(v, &DispHstxVModeTimeList[vmodetime_640x480_fast]);
-    DispHstxVModeAddStrip(v, -1);
-    DispHstxVModeAddSlot(v, hdbl, vdbl, -1, format,
-                          display_show_buffer_ptr, -1,
-                          pal, NULL, NULL, -1, 0, 0);
-#if DISPHSTX_USE_DVI
-    DispHstxDviPrepare(v);
-#else
-    DispHstxVgaPrepare(v);
-#endif
-
-    restore_interrupts(saved);
 }
 
 int display_set_video_mode(uint8_t mode) {
@@ -260,23 +264,23 @@ do_switch:
 
     switch (mode) {
     case VIDEO_MODE_640x480x16:
-        display_width      = 640;
-        display_height     = 480;
-        display_fb_stride  = 320;
+        memset(framebuffer_a, 0, sizeof(framebuffer_a));
+        display_width      = DISPLAY_WIDTH;
+        display_height     = DISPLAY_HEIGHT;
+        display_fb_stride  = FB_STRIDE;
         display_bpp        = 4;
         display_video_mode = VIDEO_MODE_640x480x16;
-        reconfigure_vmode_inplace(1, 1, DISPHSTX_FORMAT_4_PAL,
-                                   cga_palette_rgb565);
+        force_full = 1;
         return 0;
 
     case VIDEO_MODE_320x240x256:
+        memset(framebuffer_a, 0, sizeof(framebuffer_a));
         display_width      = 320;
         display_height     = 240;
         display_fb_stride  = 320;
         display_bpp        = 8;
         display_video_mode = VIDEO_MODE_320x240x256;
-        reconfigure_vmode_inplace(2, 2, DISPHSTX_FORMAT_8_PAL,
-                                   palette_256_rgb565);
+        force_full = 1;
         return 0;
 
     default:
@@ -289,7 +293,11 @@ uint8_t display_get_video_mode(void) {
 }
 
 void display_set_palette_entry(uint8_t index, uint32_t rgb888) {
-    palette_256_rgb565[index] = rgb888_to_rgb565(rgb888);
+    uint16_t c = rgb888_to_rgb565(rgb888);
+    if (palette_256_rgb565[index] != c) {
+        palette_256_rgb565[index] = c;
+        if (display_bpp == 8) force_full = 1;
+    }
 }
 
 // Set pixel in the draw buffer — mode-aware
@@ -323,16 +331,21 @@ void display_swap_buffers(void) {
     /* No-op: single-buffer mode — kept for sys_table backward compat */
 }
 
+/* "VSync" is the end of an LCD refresh pass on Core 1. */
 void display_wait_vsync(void) {
-    DispHstxWaitVSync();
+    uint32_t f = frame_count;
+    uint32_t start = time_us_32();
+    while (frame_count == f && (time_us_32() - start) < 100000)
+        __dmb();
 }
 
 uint16_t display_get_scanline(void) {
-    return pDispHstxVMode->line;
+    return current_row;
 }
 
 void display_wait_scanline(int16_t y) {
-    while ((int16_t)pDispHstxVMode->line <= y)
+    uint32_t start = time_us_32();
+    while ((int16_t)current_row <= y && (time_us_32() - start) < 100000)
         __dmb();
 }
 
@@ -346,12 +359,12 @@ void display_draw_test_pattern(void) {
             }
         }
     } else {
-        // 16 vertical color bars, each 20 bytes wide (40 pixels in 640 mode)
+        // 16 vertical color bars, each 10 bytes wide (20 pixels)
         for (int y = 0; y < FB_HEIGHT; y++) {
             uint8_t *row = &draw_buffer[y * FB_STRIDE];
             for (int bar = 0; bar < 16; bar++) {
                 uint8_t fill = (bar << 4) | bar;
-                memset(&row[bar * 20], fill, 20);
+                memset(&row[bar * 10], fill, 10);
             }
         }
     }

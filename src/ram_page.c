@@ -339,7 +339,7 @@ FRESULT vram_seek(FIL* fp, uint32_t file_offset) {
 }
 
 void read_vram_block(char* dst, uint32_t file_offset, uint32_t sz) {
-    gpio_put(PICO_DEFAULT_LED_PIN, true);
+    (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
 #ifdef BOOT_DEBUG_ACC
     goutf("Read  pagefile 0x%X<-0x%X\n", dst, file_offset);
 #endif
@@ -352,11 +352,11 @@ void read_vram_block(char* dst, uint32_t file_offset, uint32_t sz) {
     if (result != FR_OK) {
         goutf("Failed to f_read: %s (%d)\n", FRESULT_str(result), result);
     }
-    gpio_put(PICO_DEFAULT_LED_PIN, false);
+    (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
 }
 
 void flush_vram_block(const char* src, uint32_t file_offset, uint32_t sz) {
-    gpio_put(PICO_DEFAULT_LED_PIN, true);
+    (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
    // if (file_offset >= 0x100000) {
    //     sprintf(tmp, "Flush pagefile 0x%X->0x%X", src, file_offset);
    //     logMsg(tmp);
@@ -370,5 +370,5 @@ void flush_vram_block(const char* src, uint32_t file_offset, uint32_t sz) {
     if (result != FR_OK) {
         goutf("Failed to f_write: %s (%d)\n", FRESULT_str(result), result);
     }
-    gpio_put(PICO_DEFAULT_LED_PIN, false);
+    (void)0; /* activity LED is on the CYW43 chip (Pico 2 W): not driven */
 }

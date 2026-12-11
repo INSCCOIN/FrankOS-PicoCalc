@@ -29,7 +29,6 @@
 #include "hooks.h"
 #include "portable.h"
 #include "timers.h" // TODO
-#include "ps2.h"
 #include "app.h"
 #include "cmd.h"
 #include "psram_spi.h"

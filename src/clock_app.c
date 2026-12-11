@@ -491,7 +491,7 @@ hwnd_t clock_app_create(void) {
     int w = 300 + THEME_BORDER_WIDTH * 2;
     int h = CA_BTN_Y + CA_BTN_H + 12 + THEME_TITLE_HEIGHT + THEME_BORDER_WIDTH * 2;
 
-    hwnd_t hwnd = wm_create_window(90, 50, w, h, L(STR_CLOCK), WSTYLE_DIALOG,
+    hwnd_t hwnd = wm_create_window(6, 10, w, h, L(STR_CLOCK), WSTYLE_DIALOG,
                                    ca_event, ca_paint);
     if (hwnd == HWND_NULL) {
         vPortFree(cap);

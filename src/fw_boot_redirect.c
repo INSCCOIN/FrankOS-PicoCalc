@@ -22,12 +22,8 @@
 #include <stdint.h>
 
 #define FLASH_MAGIC_OVER  0x3836d91au
-#define ZB_FLASH_OFFSET   ((16ul << 20) - (1ul << 20) - (4ul << 10))  /* 0xEFF000 */
+#define ZB_FLASH_OFFSET   ((4ul << 20) - (1ul << 20) - (4ul << 10))   /* 0x2FF000 (4MB flash) */
 #define ZB_XIP_ADDR       ((volatile uint32_t *)(0x10000000 + ZB_FLASH_OFFSET))
-
-/* PS/2 keyboard GPIO pins (board_config.h values) */
-#define PS2_CLK_PIN  2
-#define PS2_DATA_PIN 3
 
 /* GPIO register addresses */
 #define IO_BANK0_BASE     0x40028000u
@@ -69,64 +65,12 @@ static void erase_zero_block(void) {
     fop(FLASH_OP_ERASE, ZB_FLASH_OFFSET, 4096, (uint8_t *)0);
 }
 
-/* ---- Raw PS/2 keyboard: check if Space key is held ---- */
+/* ---- Space-key escape ----
+ * The PicoCalc keyboard sits behind an I2C keyboard controller, which this
+ * pre-SDK stub cannot talk to.  Space is therefore never seen here; flashed
+ * firmware always runs.  To return to FRANK OS, re-flash it with BOOTSEL. */
 __attribute__((section(".boot_redirect"), noinline))
 static int check_space_key(void) {
-    /* Configure GPIO 2 (CLK) and GPIO 3 (DATA) as SIO inputs with pull-ups.
-     * GPIO_CTRL registers: IO_BANK0 + 4 + n*8.
-     * Pad registers: PADS_BANK0 + 4 + n*4. */
-    *(volatile uint32_t *)(IO_BANK0_BASE + 4 + 2 * 8) = 5; /* SIO */
-    *(volatile uint32_t *)(IO_BANK0_BASE + 4 + 3 * 8) = 5;
-
-    /* Pad config: IE | PUE | SCHMITT = (1<<6)|(1<<3)|(1<<1) = 0x4A */
-    uint32_t pad = (1u << 6) | (1u << 3) | (1u << 1);
-    *(volatile uint32_t *)(PADS_BANK0_BASE + 4 + 2 * 4) = pad;
-    *(volatile uint32_t *)(PADS_BANK0_BASE + 4 + 3 * 4) = pad;
-
-    for (volatile int d = 0; d < 5000; d++) ;
-
-    uint32_t clk_mask  = 1u << PS2_CLK_PIN;
-    uint32_t data_mask = 1u << PS2_DATA_PIN;
-
-    /* Try to receive PS/2 bytes for up to ~30 attempts.
-     * If the user holds Space, the keyboard sends 0x29 repeatedly.
-     * After power-on, the keyboard sends BAT (0xAA) first — we skip it. */
-    for (int attempt = 0; attempt < 30; attempt++) {
-        int timeout = 200000;
-        while ((GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-        if (timeout <= 0) continue;
-
-        timeout = 50000;
-        while (!(GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-        if (timeout <= 0) continue;
-
-        uint8_t data = 0;
-        int ok = 1;
-        for (int i = 0; i < 8 && ok; i++) {
-            timeout = 50000;
-            while ((GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            if (timeout <= 0) { ok = 0; break; }
-            if (GPIO_IN_REG & data_mask) data |= (1u << i);
-            timeout = 50000;
-            while (!(GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-            if (timeout <= 0) { ok = 0; break; }
-        }
-        if (!ok) continue;
-
-        /* Skip parity bit */
-        timeout = 50000;
-        while ((GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-        timeout = 50000;
-        while (!(GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-
-        /* Skip stop bit */
-        timeout = 50000;
-        while ((GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-        timeout = 50000;
-        while (!(GPIO_IN_REG & clk_mask) && --timeout > 0) ;
-
-        if (data == 0x29) return 1;   /* Space (PS/2 Set 2) */
-    }
     return 0;
 }
 

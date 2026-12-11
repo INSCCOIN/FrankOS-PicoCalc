@@ -1,5 +1,5 @@
 /*
- * FRANK OS — I2S Audio Driver (PIO1 + DMA ping-pong)
+ * FRANK OS — Audio driver API (PicoCalc: PWM + DMA ping-pong)
  * Copyright (c) 2026 Mikhail Matveev <xtreme@rh1.tech>
  * https://rh1.tech
  *

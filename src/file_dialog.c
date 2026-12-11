@@ -54,7 +54,7 @@ extern const uint8_t fn_icon16_up[];
  * +------------------------------------------------------+
  */
 
-#define FD_CLIENT_W    320
+#define FD_CLIENT_W    304   /* fits the 320px PicoCalc screen */
 #define FD_CLIENT_H    250
 #define FD_PAD           8
 
