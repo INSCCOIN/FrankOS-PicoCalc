@@ -250,6 +250,5 @@ endif()
 # RP2350-A2 erratum E10: picotool adds an "absolute" UF2 block, by default at
 # 0x10FFFF00.  On the Pico 2 W's 4MB flash that address wraps into the
 # sys_table sector, so place it in the unused page below ZERO_BLOCK instead.
-set_target_properties(frankos PROPERTIES PICOTOOL_EXTRA_UF2_ARGS "--abs-block;0x102FEF00")
 
 pico_add_extra_outputs(frankos)
