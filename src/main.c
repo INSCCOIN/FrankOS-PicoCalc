@@ -44,6 +44,8 @@
 #include "window_theme.h"
 #include "font.h"
 #include "pc_kbd.h"
+#include "hardware/irq.h"
+#include "hardware/structs/timer.h"
 #include "lcd.h"
 
 #ifdef BOOT_DIAG
@@ -232,6 +234,54 @@ static void hex32(char *buf, uint32_t v) {
     }
     buf[8] = '\0';
 }
+
+#ifdef BOOT_DIAG
+/* Stall detector: hardware alarm 2 fires every second during early boot
+ * and prints where core 0 was interrupted.  If boot hangs, the PC shown
+ * on screen stays inside the stuck function. */
+#define DIAG_ALARM 2
+static volatile uint32_t diag_ticks;
+
+void __attribute__((used)) diag_alarm_c(uint32_t *stack) {
+    timer_hw->intr = 1u << DIAG_ALARM;
+    timer_hw->alarm[DIAG_ALARM] = timer_hw->timerawl + 1000000u;
+    char line[40], h[9];
+    display_clear(COLOR_BLUE);
+    bsod_text(1, 1, "BOOT STALL DETECTOR");
+    memcpy(line, "seconds: ", 9); hex32(h, ++diag_ticks); memcpy(line + 9, h, 9);
+    bsod_text(1, 3, line);
+    memcpy(line, "PC = ", 5); hex32(h, stack[6]); memcpy(line + 5, h, 9);
+    bsod_text(1, 5, line);
+    memcpy(line, "LR = ", 5); hex32(h, stack[5]); memcpy(line + 5, h, 9);
+    bsod_text(1, 6, line);
+    bsod_text(1, 8, "Photo this screen please.");
+    display_refresh_sync();
+}
+
+static void __attribute__((naked)) diag_alarm_isr(void) {
+    __asm volatile(
+        "tst lr, #4      \n"
+        "ite eq          \n"
+        "mrseq r0, msp   \n"
+        "mrsne r0, psp   \n"
+        "push {r4, lr}   \n"
+        "bl diag_alarm_c \n"
+        "pop {r4, pc}    \n"
+    );
+}
+
+static void diag_stall_start(void) {
+    irq_set_exclusive_handler(TIMER0_IRQ_0 + DIAG_ALARM, diag_alarm_isr);
+    timer_hw->alarm[DIAG_ALARM] = timer_hw->timerawl + 3000000u;
+    timer_hw->inte |= 1u << DIAG_ALARM;
+    irq_set_enabled(TIMER0_IRQ_0 + DIAG_ALARM, true);
+}
+
+static void diag_stall_stop(void) {
+    irq_set_enabled(TIMER0_IRQ_0 + DIAG_ALARM, false);
+    timer_hw->inte &= ~(1u << DIAG_ALARM);
+}
+#endif
 
 void __attribute__((used)) hardfault_c_handler(uint32_t *stack, uint32_t lr_val) {
 #ifdef BOOT_DIAG
@@ -1043,6 +1093,9 @@ int main(void) {
     printf("PSRAM: %u KB\n", psram_detected_bytes() / 1024);
     stdio_flush();
     diag(0x780F); /* purple: PSRAM message printed */
+#ifdef BOOT_DIAG
+    diag_stall_start();
+#endif
 
     printf("Initializing PicoCalc keyboard...\n"); stdio_flush();
     if (pc_kbd_init()) {
@@ -1099,6 +1152,9 @@ int main(void) {
      * lockout handler so flash_block() can safely pause Core 1 during flash
      * erase/program operations.  Done after SD mount to avoid SIO FIFO IRQ
      * interfering with SPI init. */
+#ifdef BOOT_DIAG
+    diag_stall_stop();
+#endif
     diag(0x001F); /* blue: about to start core1 refresh */
     display_start_core1();
 
