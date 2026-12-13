@@ -236,7 +236,18 @@ void display_init(void) {
     force_full = 1;
 }
 
+static volatile bool core1_started;
+
+/* Push the framebuffer to the LCD from the calling core.  Used by the
+ * HardFault screen, which can fire before core 1 has been started. */
+void display_refresh_sync(void) {
+    if (core1_started) return;
+    force_full = 1;
+    refresh_pass();
+}
+
 void display_start_core1(void) {
+    core1_started = true;
     multicore_reset_core1();
     multicore_launch_core1(core1_main);
 }

@@ -235,7 +235,8 @@ static void hex32(char *buf, uint32_t v) {
 
 void __attribute__((used)) hardfault_c_handler(uint32_t *stack, uint32_t lr_val) {
 #ifdef BOOT_DIAG
-    if (diag_lcd_up) lcd_fill(0, 0, 320, 320, 0xF81F); /* magenta: HardFault */
+    if (diag_lcd_up) { lcd_fill(0, 0, 320, 320, 0xF81F); /* magenta: HardFault */
+                       busy_wait_ms(500); }
 #endif
     g_crash_dump.magic  = 0xDEAD0001;
     g_crash_dump.pc     = stack[6];
@@ -300,6 +301,7 @@ void __attribute__((used)) hardfault_c_handler(uint32_t *stack, uint32_t lr_val)
     }
 
     display_swap_buffers();
+    display_refresh_sync();
 
     // Reboot via watchdog in ~10 seconds so the user can read the BSOD.
     watchdog_enable(10000, false);
@@ -1030,7 +1032,9 @@ int main(void) {
     printf("PSRAM: init on CS pin %u\n", psram_pin); stdio_flush();
     psram_init(psram_pin);
 #endif
+    diag(0xFFFF); /* white: about to probe PSRAM */
     psram_heap_init();
+    diag(0x8410); /* grey: PSRAM probe done */
     printf("PSRAM: %u KB\n", psram_detected_bytes() / 1024);
     stdio_flush();
 

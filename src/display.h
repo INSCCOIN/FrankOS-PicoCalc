@@ -83,6 +83,7 @@ void display_draw_test_pattern(void);
 
 /* Start the LCD refresh loop on Core 1.  Call once, after display_init(). */
 void display_start_core1(void);
+void display_refresh_sync(void);
 
 /* Force the next LCD refresh to repaint every row. */
 void display_force_refresh(void);
