@@ -275,6 +275,9 @@ static void diag_stall_start(void) {
     timer_hw->alarm[DIAG_ALARM] = timer_hw->timerawl + 3000000u;
     timer_hw->inte |= 1u << DIAG_ALARM;
     irq_set_enabled(TIMER0_IRQ_0 + DIAG_ALARM, true);
+    /* FreeRTOS calls made before the scheduler starts leave BASEPRI
+     * raised; clear it so this alarm can fire. */
+    __asm volatile ("msr basepri, %0\n cpsie i" :: "r"(0) : "memory");
 }
 
 static void diag_stall_stop(void) {
