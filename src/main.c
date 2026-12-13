@@ -44,6 +44,15 @@
 #include "window_theme.h"
 #include "font.h"
 #include "pc_kbd.h"
+#include "lcd.h"
+
+#ifdef BOOT_DIAG
+/* Paint the whole panel a solid colour to show how far boot got. */
+static void diag(uint16_t c) { lcd_fill(0, 0, 320, 320, c); sleep_ms(400); }
+static int diag_lcd_up;
+#else
+#define diag(c) ((void)0)
+#endif
 #include "psram.h"
 #include "swap.h"
 #include "alttab.h"
@@ -225,6 +234,9 @@ static void hex32(char *buf, uint32_t v) {
 }
 
 void __attribute__((used)) hardfault_c_handler(uint32_t *stack, uint32_t lr_val) {
+#ifdef BOOT_DIAG
+    if (diag_lcd_up) lcd_fill(0, 0, 320, 320, 0xF81F); /* magenta: HardFault */
+#endif
     g_crash_dump.magic  = 0xDEAD0001;
     g_crash_dump.pc     = stack[6];
     g_crash_dump.lr     = stack[5];
@@ -977,6 +989,10 @@ int main(void) {
         ram_vector_table[15] = (uint32_t)(uintptr_t)isr_systick;
     }
 
+#ifdef BOOT_DIAG
+    lcd_init(); diag_lcd_up = 1;
+    diag(0xF800); /* red: main() reached, clocks set */
+#endif
     stdio_init_all();
     /* PicoCalc: stdio goes to UART0 (GP0/GP1, the PicoCalc's USB-C serial
      * port) and, in dev builds, also to the Pico's USB CDC.  Boot does not
@@ -1006,6 +1022,7 @@ int main(void) {
     printf("Initializing display...\n"); stdio_flush();
     display_init();
     printf("Display initialized\n"); stdio_flush();
+    diag(0xFD20); /* orange: display_init done */
 
     /* Initialize PSRAM (if HW init is compiled in) and probe size */
 #ifdef PSRAM_MAX_FREQ_MHZ
@@ -1026,6 +1043,7 @@ int main(void) {
     stdio_flush();
 
     wm_init();
+    diag(0xFFE0); /* yellow: PSRAM heap + keyboard done */
 
     /* Mount SD card */
     printf("Mounting SD card...\n"); stdio_flush();
@@ -1038,6 +1056,7 @@ int main(void) {
 
     /* Load persistent settings from /fos/settings.dat (safe if no SD) */
     settings_load();
+    diag(0x07E0); /* green: SD + settings done */
 
     /* Restore the PicoCalc backlights (applied by the input task) */
     pc_kbd_request_lcd_backlight(settings_get()->lcd_backlight);
@@ -1060,6 +1079,7 @@ int main(void) {
 
     /* Load saved WiFi config from /fos/wifi.dat */
     wifi_config_load();
+    diag(0x07FF); /* cyan: sound + wifi config done */
 
     /* No ESP-01 netcard on the PicoCalc: netcard_init_async() is not
      * called. */
@@ -1068,6 +1088,7 @@ int main(void) {
      * lockout handler so flash_block() can safely pause Core 1 during flash
      * erase/program operations.  Done after SD mount to avoid SIO FIFO IRQ
      * interfering with SPI init. */
+    diag(0x001F); /* blue: about to start core1 refresh */
     display_start_core1();
 
     /* Play startup sound (spawns a one-shot FreeRTOS task) */

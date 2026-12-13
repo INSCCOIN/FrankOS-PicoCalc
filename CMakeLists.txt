@@ -237,6 +237,11 @@ target_link_options(frankos PRIVATE
     -Wl,--undefined=sys_table_ptrs
 )
 
+# -DBOOT_DIAG=1: paint the LCD a solid colour at each boot stage
+if(BOOT_DIAG)
+    target_compile_definitions(frankos PRIVATE BOOT_DIAG=1)
+endif()
+
 # USB HID Host uses the USB port — disable CDC stdio, use UART instead
 if(USB_HID_ENABLED)
     pico_enable_stdio_usb(frankos 0)
