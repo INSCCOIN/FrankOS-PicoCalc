@@ -48,6 +48,13 @@ unsigned int __not_in_flash_func(butter_psram_size)(void) {
     if (cached_psram_size != -1)
         return (unsigned int)cached_psram_size;
 
+#ifndef PSRAM_MAX_FREQ_MHZ
+    /* No PSRAM wired to QMI CS1 (PicoCalc / Pico 2 W): writing to the
+     * XIP window with CS1 unconfigured raises a bus fault. */
+    cached_psram_size = 0;
+    return 0;
+#endif
+
     /* Write marker values at progressively lower boundaries */
     for (register int i = MB8; i < (int)MB16; i += 4096)
         PSRAM_PROBE[i] = 16;
