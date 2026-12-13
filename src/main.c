@@ -991,6 +991,11 @@ int main(void) {
         ram_vector_table[15] = (uint32_t)(uintptr_t)isr_systick;
     }
 
+    /* Hold the speaker pins low until audio starts, so the amplifier
+     * does not pick up noise from floating inputs (crackle at boot). */
+    gpio_init(AUDIO_PWM_PIN_L); gpio_set_dir(AUDIO_PWM_PIN_L, GPIO_OUT); gpio_put(AUDIO_PWM_PIN_L, 0);
+    gpio_init(AUDIO_PWM_PIN_R); gpio_set_dir(AUDIO_PWM_PIN_R, GPIO_OUT); gpio_put(AUDIO_PWM_PIN_R, 0);
+
 #ifdef BOOT_DIAG
     lcd_init(); diag_lcd_up = 1;
     diag(0xF800); /* red: main() reached, clocks set */
@@ -1037,6 +1042,7 @@ int main(void) {
     diag(0x8410); /* grey: PSRAM probe done */
     printf("PSRAM: %u KB\n", psram_detected_bytes() / 1024);
     stdio_flush();
+    diag(0x780F); /* purple: PSRAM message printed */
 
     printf("Initializing PicoCalc keyboard...\n"); stdio_flush();
     if (pc_kbd_init()) {
@@ -1045,6 +1051,7 @@ int main(void) {
         printf("Keyboard controller not responding\n");
     }
     stdio_flush();
+    diag(0xA145); /* brown: keyboard init done */
 
     wm_init();
     diag(0xFFE0); /* yellow: PSRAM heap + keyboard done */
